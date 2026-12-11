@@ -1,7 +1,9 @@
-import { ISOLATION_LEVEL } from 'mssql'
+import sql from 'mssql'
 import type { BootstrapData } from '@subs/shared'
 import { getPool, requestFor, withTransaction } from '../lib/db'
 import { mapGame, mapPlayer, mapSegment, mapShift, mapShiftSplit, mapTeam, type Row } from '../lib/mappers'
+
+const { ISOLATION_LEVEL } = sql
 
 const BOOTSTRAP_QUERY = `
 SELECT Id AS id, Name AS name, CreatedAt AS createdAt, UpdatedAt AS updatedAt,

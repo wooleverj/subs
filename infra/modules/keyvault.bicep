@@ -1,9 +1,6 @@
 param location string
-param namePrefix string
-param environment string
+param vaultName string
 param tags object = {}
-
-var vaultName = '${namePrefix}-kv-${environment}'
 
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   name: vaultName

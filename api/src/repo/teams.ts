@@ -10,6 +10,14 @@ const TEAM_COLUMNS = `
   DefaultLineupPriority AS defaultLineupPriority
 `
 
+// SQL Server requires OUTPUT column references to be qualified with the
+// INSERTED pseudo-table; unqualified names raise "Invalid column name".
+const TEAM_OUTPUT_COLUMNS = `
+  INSERTED.Id AS id, INSERTED.Name AS name, INSERTED.CreatedAt AS createdAt, INSERTED.UpdatedAt AS updatedAt,
+  INSERTED.DefaultLineupTemplateJson AS defaultLineupTemplateJson,
+  INSERTED.DefaultLineupPriority AS defaultLineupPriority
+`
+
 export async function createTeam(input: CreateTeamInput): Promise<Team> {
   const pool = await getPool()
   const id = crypto.randomUUID()
@@ -19,7 +27,7 @@ export async function createTeam(input: CreateTeamInput): Promise<Team> {
     .input('name', sql.NVarChar(200), input.name)
     .query(`
       INSERT INTO dbo.Teams (Id, Name)
-      OUTPUT ${TEAM_COLUMNS}
+      OUTPUT ${TEAM_OUTPUT_COLUMNS}
       VALUES (@id, @name)
     `)
 
@@ -51,7 +59,7 @@ export async function updateTeam(id: string, input: UpdateTeamInput): Promise<Te
   const result = await request.query(`
     UPDATE dbo.Teams
     SET ${sets.join(', ')}
-    OUTPUT ${TEAM_COLUMNS}
+    OUTPUT ${TEAM_OUTPUT_COLUMNS}
     WHERE Id = @id
   `)
 

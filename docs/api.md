@@ -185,12 +185,13 @@ shifts are recalculated; completed shifts and prior playtime are preserved.
 
 ## Operations
 
-### `POST /api/admin/migrate`
+### `POST /api/migrations/apply`
 
 Applies pending SQL migrations. Requires header `x-migrate-key` matching the
 `MIGRATE_KEY` app setting. Returns `200 {"applied":["001"]}` (or an empty list).
 The endpoint is only useful inside the VNet, where the SQL private endpoint is
-reachable; it returns `404` when `MIGRATE_KEY` is not configured.
+reachable; it returns `404` when `MIGRATE_KEY` is not configured. Routes under
+the Function host's built-in `admin/` prefix are rejected, hence this path.
 
 ## Concurrency
 

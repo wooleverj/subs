@@ -43,6 +43,10 @@ Supporting resources:
 - The Static Web App **linked backend** must be in a supported region relative to
   the Static Web App. Keep both resources in the same region where possible, and
   verify `az staticwebapp backends link` succeeds during the topology spike.
+- Linking a backend turns on App Service Authentication on the function app and
+  makes direct calls (migrations, smoke checks) return `401`. The Bicep module
+  disables it after the link, because v1 has no user accounts (see
+  `docs/security.md`).
 - Flex Consumption requires a storage account for deployment; the Bicep module
   configures a blob container and system-assigned identity auth.
 - SQL private endpoints require the `private-endpoints` subnet and the private

@@ -37,7 +37,7 @@ resource database 'Microsoft.Sql/servers/databases@2023-08-01-preview' = {
   }
   properties: {
     autoPauseDelay: 60
-    minCapacity: 0.5
+    minCapacity: json('0.5')
     zoneRedundant: false
     readScale: 'Disabled'
     collation: 'SQL_Latin1_General_CP1_CI_AS'

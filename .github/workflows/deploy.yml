@@ -1,23 +1,24 @@
 name: deploy
 
+# Builds once, then releases the same artifacts to dev and, after dev passes its
+# smoke checks and a reviewer approves, to production.
+
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      deploy_infra:
+        description: Deploy infrastructure in every environment, even if infra/ is unchanged
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   id-token: write
 
-concurrency:
-  group: deploy-${{ github.ref }}
-  cancel-in-progress: false
-
 env:
   NODE_VERSION: '20'
-  AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
-  AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
-  ENVIRONMENT: prod
 
 jobs:
   build:
@@ -61,158 +62,28 @@ jobs:
           path: api/deploy
           retention-days: 30
 
-  infrastructure:
-    name: Deploy infrastructure
-    runs-on: ubuntu-latest
+  dev:
+    name: dev
     needs: build
-    environment: production
-    outputs:
-      functionAppName: ${{ fromJSON(steps.deploy.outputs.deploymentOutputs).functionAppName.value }}
-      functionAppHostName: ${{ fromJSON(steps.deploy.outputs.deploymentOutputs).functionAppHostName.value }}
-      staticWebAppName: ${{ fromJSON(steps.deploy.outputs.deploymentOutputs).staticWebAppName.value }}
-      staticWebAppHostName: ${{ fromJSON(steps.deploy.outputs.deploymentOutputs).staticWebAppHostName.value }}
-    steps:
-      - uses: actions/checkout@v4
+    uses: ./.github/workflows/deploy-env.yml
+    concurrency:
+      group: deploy-dev
+      cancel-in-progress: false
+    with:
+      environment: dev
+      bicep_env: dev
+      deploy_infra: ${{ inputs.deploy_infra == true }}
+    secrets: inherit
 
-      - uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Validate Bicep
-        run: az bicep build --file infra/main.bicep --stdout > /dev/null
-
-      - name: Deploy resource group
-        id: deploy
-        uses: azure/arm-deploy@v2
-        with:
-          scope: resourcegroup
-          resourceGroupName: ${{ env.AZURE_RESOURCE_GROUP }}
-          template: infra/main.bicep
-          parameters: >-
-            environment=${{ env.ENVIRONMENT }}
-            location=${{ env.AZURE_LOCATION }}
-            sqlAdminPassword=${{ secrets.SQL_ADMIN_PASSWORD }}
-            migrateKey=${{ secrets.MIGRATE_KEY }}
-            alertEmail=${{ secrets.ALERT_EMAIL }}
-          failOnStdErr: false
-
-  deploy-api:
-    name: Deploy API
-    runs-on: ubuntu-latest
-    needs: infrastructure
-    environment: production
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download API artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: api-${{ github.sha }}
-          path: api/deploy
-
-      - name: Install production dependencies
-        working-directory: api/deploy
-        run: npm install --omit=dev --no-audit --no-fund
-
-      - uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Deploy function app
-        uses: azure/functions-action@v1
-        with:
-          app-name: ${{ needs.infrastructure.outputs.functionAppName }}
-          package: api/deploy
-          sku: flexconsumption
-
-  migrate:
-    name: Run migrations
-    runs-on: ubuntu-latest
-    needs: [infrastructure, deploy-api]
-    environment: production
-    steps:
-      - name: Apply migrations through the in-VNet endpoint
-        shell: bash
-        run: |
-          set -euo pipefail
-          url="https://${{ needs.infrastructure.outputs.functionAppHostName }}/api/admin/migrate"
-          status=$(curl -sS -o migrate-response.json -w '%{http_code}' \
-            -X POST "$url" \
-            -H "x-migrate-key: ${{ secrets.MIGRATE_KEY }}")
-          cat migrate-response.json
-          if [ "$status" != "200" ]; then
-            echo "Migration failed with status $status"
-            exit 1
-          fi
-          if grep -q '"error"' migrate-response.json; then
-            echo "Migration returned an error payload"
-            exit 1
-          fi
-
-  deploy-spa:
-    name: Deploy SPA
-    runs-on: ubuntu-latest
-    needs: [infrastructure, migrate]
-    environment: production
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download client artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: client-${{ github.sha }}
-          path: dist
-
-      - uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Fetch Static Web App deployment token
-        id: swa-token
-        shell: bash
-        run: |
-          set -euo pipefail
-          token=$(az staticwebapp secrets list \
-            --name "${{ needs.infrastructure.outputs.staticWebAppName }}" \
-            --resource-group "${{ env.AZURE_RESOURCE_GROUP }}" \
-            --query properties.apiKey -o tsv)
-          echo "::add-mask::$token"
-          echo "SWA_TOKEN=$token" >> "$GITHUB_OUTPUT"
-
-      - name: Deploy client
-        uses: Azure/static-web-apps-deploy@v1
-        with:
-          azure_static_web_apps_api_token: ${{ steps.swa-token.outputs.SWA_TOKEN }}
-          action: upload
-          app_location: dist
-          api_location: ''
-          output_location: ''
-          skip_app_build: true
-
-  smoke:
-    name: Smoke checks
-    runs-on: ubuntu-latest
-    needs: [infrastructure, deploy-spa]
-    steps:
-      - name: Check health and bootstrap
-        shell: bash
-        run: |
-          set -euo pipefail
-          base="https://${{ needs.infrastructure.outputs.staticWebAppHostName }}"
-          echo "Commit: ${{ github.sha }}"
-          echo "Environment: ${{ env.ENVIRONMENT }}"
-          echo "Base URL: $base"
-
-          health=$(curl -sS -f "$base/api/health")
-          echo "health: $health"
-          echo "$health" | grep -q '"status":"ok"'
-
-          bootstrap=$(curl -sS -f "$base/api/bootstrap")
-          echo "bootstrap bytes: ${#bootstrap}"
-          echo "$bootstrap" | grep -q '"teams"'
+  production:
+    name: production
+    needs: dev
+    uses: ./.github/workflows/deploy-env.yml
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    with:
+      environment: production
+      bicep_env: prod
+      deploy_infra: ${{ inputs.deploy_infra == true }}
+    secrets: inherit

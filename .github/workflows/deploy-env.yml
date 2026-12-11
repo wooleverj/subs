@@ -1,0 +1,196 @@
+name: deploy-env
+
+# Releases the build artifacts of the calling run to one environment.
+# Called by deploy.yml once for dev and once for production. Concurrency is set by
+# the caller (group deploy-<environment>) and shared with rollback.yml.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub environment to release to (dev or production).
+        type: string
+        required: true
+      bicep_env:
+        description: Parameter file under infra/environments (dev or prod).
+        type: string
+        required: true
+      deploy_infra:
+        description: Force the infrastructure deployment.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  # One job, so a protected environment asks for approval once per release.
+  # Steps run in order and a failed step stops the rest:
+  # infrastructure -> API -> migrations -> SPA.
+  deploy:
+    name: Deploy (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    outputs:
+      staticWebAppHostName: ${{ steps.infra.outputs.static-web-app-host-name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Resolve infrastructure
+        id: infra
+        uses: ./.github/actions/resolve-infra
+        with:
+          resource-group: ${{ vars.AZURE_RESOURCE_GROUP }}
+          mode: auto
+          force: ${{ inputs.deploy_infra }}
+          bicep-env: ${{ inputs.bicep_env }}
+          location: ${{ vars.AZURE_LOCATION }}
+          sql-admin-password: ${{ secrets.SQL_ADMIN_PASSWORD }}
+          migrate-key: ${{ secrets.MIGRATE_KEY }}
+          alert-email: ${{ secrets.ALERT_EMAIL }}
+
+      - name: Download API artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: api-${{ github.sha }}
+          path: api/deploy
+
+      - name: Install API production dependencies
+        working-directory: api/deploy
+        run: npm install --omit=dev --no-audit --no-fund
+
+      - name: Deploy API
+        uses: azure/functions-action@v1
+        with:
+          app-name: ${{ steps.infra.outputs.function-app-name }}
+          package: api/deploy
+          sku: flexconsumption
+          # Flex Consumption rejects SCM_DO_BUILD_DURING_DEPLOYMENT and
+          # ENABLE_ORYX_BUILD. The action temporarily sets both unless they are
+          # empty strings; dependencies are already installed in the workflow.
+          scm-do-build-during-deployment: ''
+          enable-oryx-build: ''
+
+      - name: Apply migrations through the Function endpoint
+        shell: bash
+        env:
+          MIGRATE_URL: https://${{ steps.infra.outputs.function-app-host-name }}/api/migrations/apply
+          MIGRATE_KEY: ${{ secrets.MIGRATE_KEY }}
+        run: |
+          set -euo pipefail
+          # The worker that hosts the freshly deployed package may still be
+          # starting when the deployment step returns, so retry until it answers.
+          attempt=1
+          max_attempts=30
+          status=000
+          while [ "$attempt" -le "$max_attempts" ]; do
+            status=$(curl -sS -o migrate-response.json -w '%{http_code}' \
+              -X POST "$MIGRATE_URL" \
+              -H "x-migrate-key: $MIGRATE_KEY") || status=000
+            cat migrate-response.json
+            echo "migration attempt ${attempt}/${max_attempts}: status ${status}"
+            if [ "$status" = "200" ]; then
+              break
+            fi
+            attempt=$((attempt + 1))
+            sleep 10
+          done
+          if [ "$status" != "200" ]; then
+            echo "::error::Migration failed with status $status"
+            exit 1
+          fi
+          if grep -q '"error"' migrate-response.json; then
+            echo "::error::Migration returned an error payload"
+            exit 1
+          fi
+
+      - name: Download client artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: client-${{ github.sha }}
+          path: dist
+
+      - name: Fetch Static Web App deployment token
+        id: swa-token
+        shell: bash
+        env:
+          SWA_NAME: ${{ steps.infra.outputs.static-web-app-name }}
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+        run: |
+          set -euo pipefail
+          token=$(az staticwebapp secrets list \
+            --name "$SWA_NAME" \
+            --resource-group "$RESOURCE_GROUP" \
+            --query properties.apiKey -o tsv)
+          echo "::add-mask::$token"
+          echo "SWA_TOKEN=$token" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy SPA
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ steps.swa-token.outputs.SWA_TOKEN }}
+          action: upload
+          app_location: dist
+          api_location: ''
+          output_location: ''
+          skip_app_build: true
+
+  smoke:
+    name: Smoke checks (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    needs: deploy
+    steps:
+      - name: Check health and bootstrap
+        shell: bash
+        env:
+          BASE_URL: https://${{ needs.deploy.outputs.staticWebAppHostName }}
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          echo "Commit: $GITHUB_SHA"
+          echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          echo "Environment: $TARGET_ENVIRONMENT"
+          echo "Base URL: $BASE_URL"
+
+          health=$(curl -sS -f --retry 3 --retry-delay 10 --retry-all-errors "$BASE_URL/api/health")
+          echo "health: $health"
+          echo "$health" | grep -q '"status":"ok"'
+
+          bootstrap=$(curl -sS -f "$BASE_URL/api/bootstrap")
+          echo "bootstrap bytes: ${#bootstrap}"
+          echo "$bootstrap" | grep -q '"teams"'
+
+          {
+            echo "### Release (${TARGET_ENVIRONMENT})"
+            echo ""
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- URL: ${BASE_URL}"
+            echo "- Smoke checks: passed"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Rollback guidance
+        if: failure()
+        shell: bash
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          {
+            echo "### Smoke checks failed (${TARGET_ENVIRONMENT})"
+            echo ""
+            echo "Redeploy the last good release's artifacts:"
+            echo ""
+            echo '```bash'
+            echo "gh workflow run rollback.yml -f run_id=<last-good-deploy-run-id> -f environment=${TARGET_ENVIRONMENT}"
+            echo '```'
+            echo ""
+            echo "See docs/runbook.md#rollback. Migrations are forward-only; a bad migration needs a compensating migration."
+          } | tee -a "$GITHUB_STEP_SUMMARY"

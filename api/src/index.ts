@@ -89,7 +89,7 @@ app.http('health', {
 app.http('migrate', {
   methods: ['POST'],
   authLevel: 'anonymous',
-  route: 'admin/migrate',
+  route: 'migrations/apply',
   handler: withErrors(migrateHandler),
 })
 

@@ -1,0 +1,196 @@
+name: Resolve infrastructure
+description: >-
+  Deploys infra/main.bicep when an environment needs it and otherwise reuses the
+  environment's last successful deployment. Emits the resource names later steps use.
+  Requires a full-history checkout (fetch-depth: 0) and a signed-in Azure CLI.
+
+inputs:
+  resource-group:
+    description: Target resource group.
+    required: true
+  mode:
+    description: >-
+      'auto' deploys when forced, when no prior deployment exists, or when infra/ changed
+      since the last successful deployment. 'lookup' never deploys and fails when no
+      prior deployment exists.
+    required: false
+    default: auto
+  force:
+    description: "'true' deploys infrastructure regardless of changes (auto mode only)."
+    required: false
+    default: 'false'
+  bicep-env:
+    description: Parameter file to deploy with, infra/environments/<bicep-env>.bicepparam.
+    required: false
+    default: ''
+  location:
+    description: Optional location override. Empty uses the resource group's location.
+    required: false
+    default: ''
+  sql-admin-password:
+    description: SQL administrator password, read by the .bicepparam file.
+    required: false
+    default: ''
+  migrate-key:
+    description: Migration endpoint shared secret, read by the .bicepparam file.
+    required: false
+    default: ''
+  alert-email:
+    description: Budget alert recipient, read by the .bicepparam file.
+    required: false
+    default: ''
+
+outputs:
+  deployed:
+    description: "'true' when this run deployed infrastructure."
+    value: ${{ steps.resolve.outputs.deployed }}
+  deployment-name:
+    description: Name of the deployment whose outputs were used (subs-<sha>).
+    value: ${{ steps.resolve.outputs.deployment-name }}
+  function-app-name:
+    value: ${{ steps.resolve.outputs.function-app-name }}
+  function-app-host-name:
+    value: ${{ steps.resolve.outputs.function-app-host-name }}
+  static-web-app-name:
+    value: ${{ steps.resolve.outputs.static-web-app-name }}
+  static-web-app-host-name:
+    value: ${{ steps.resolve.outputs.static-web-app-host-name }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      env:
+        RESOURCE_GROUP: ${{ inputs.resource-group }}
+        MODE: ${{ inputs.mode }}
+        FORCE: ${{ inputs.force }}
+        BICEP_ENV: ${{ inputs.bicep-env }}
+        LOCATION_OVERRIDE: ${{ inputs.location }}
+        INPUT_SQL_ADMIN_PASSWORD: ${{ inputs.sql-admin-password }}
+        INPUT_MIGRATE_KEY: ${{ inputs.migrate-key }}
+        INPUT_ALERT_EMAIL: ${{ inputs.alert-email }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "$RESOURCE_GROUP" ]; then
+          echo "::error::resource-group is empty. Set the AZURE_RESOURCE_GROUP variable on the GitHub environment."
+          exit 1
+        fi
+
+        # Only top-level deployments are named subs-<sha>; nested module deployments
+        # (network, sql, functions, ...) never match this filter.
+        prior=$(az deployment group list \
+          --resource-group "$RESOURCE_GROUP" \
+          --query "[?starts_with(name, 'subs-') && properties.provisioningState=='Succeeded'] | sort_by(@, &properties.timestamp) | [-1].name" \
+          -o tsv)
+        prior_sha="${prior#subs-}"
+        echo "Last successful infrastructure deployment: ${prior:-<none>}"
+
+        deploy=false
+        reason=""
+        case "$MODE" in
+          lookup)
+            if [ -z "$prior" ]; then
+              echo "::error::No successful subs-* deployment in $RESOURCE_GROUP. Run the deploy workflow first."
+              exit 1
+            fi
+            reason="lookup only"
+            ;;
+          auto)
+            if [ "$FORCE" = "true" ]; then
+              deploy=true; reason="forced by deploy_infra"
+            elif [ -z "$prior" ]; then
+              deploy=true; reason="no prior infrastructure deployment"
+            elif ! git cat-file -e "${prior_sha}^{commit}" 2>/dev/null; then
+              deploy=true; reason="prior commit ${prior_sha} is not in history"
+            elif ! git diff --quiet "$prior_sha" HEAD -- infra/; then
+              deploy=true; reason="infra/ changed since ${prior_sha}"
+            else
+              reason="infra/ unchanged since ${prior_sha}"
+            fi
+            ;;
+          *)
+            echo "::error::Unknown mode '$MODE'. Use 'auto' or 'lookup'."
+            exit 1
+            ;;
+        esac
+        echo "Decision: deploy=$deploy ($reason)"
+
+        outputs_file="$RUNNER_TEMP/infra-outputs.json"
+
+        if [ "$deploy" = "true" ]; then
+          if [ -z "$BICEP_ENV" ]; then
+            echo "::error::bicep-env is required to deploy infrastructure."
+            exit 1
+          fi
+          if [ -z "$INPUT_SQL_ADMIN_PASSWORD" ] || [ -z "$INPUT_MIGRATE_KEY" ]; then
+            echo "::error::SQL_ADMIN_PASSWORD and MIGRATE_KEY secrets are required to deploy infrastructure."
+            exit 1
+          fi
+
+          # .bicepparam files read these with readEnvironmentVariable().
+          export SQL_ADMIN_PASSWORD="$INPUT_SQL_ADMIN_PASSWORD"
+          export MIGRATE_KEY="$INPUT_MIGRATE_KEY"
+          if [ -n "$INPUT_ALERT_EMAIL" ]; then
+            export ALERT_EMAIL="$INPUT_ALERT_EMAIL"
+          fi
+
+          az bicep upgrade --only-show-errors || az bicep install --only-show-errors
+
+          name="subs-${GITHUB_SHA}"
+          args=(
+            --resource-group "$RESOURCE_GROUP"
+            --name "$name"
+            --parameters "infra/environments/${BICEP_ENV}.bicepparam"
+          )
+          if [ -n "$LOCATION_OVERRIDE" ]; then
+            args+=(--parameters "location=${LOCATION_OVERRIDE}")
+          fi
+
+          az deployment group create "${args[@]}" \
+            --query properties.outputs -o json --only-show-errors > "$outputs_file"
+        else
+          name="$prior"
+          az deployment group show \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$name" \
+            --query properties.outputs -o json > "$outputs_file"
+        fi
+
+        read_output() {
+          local value
+          value=$(jq -r --arg key "$1" '.[$key].value // empty' "$outputs_file")
+          if [ -z "$value" ]; then
+            echo "::error::Deployment $name has no '$1' output." >&2
+            exit 1
+          fi
+          printf '%s' "$value"
+        }
+
+        function_app_name=$(read_output functionAppName)
+        function_app_host_name=$(read_output functionAppHostName)
+        static_web_app_name=$(read_output staticWebAppName)
+        static_web_app_host_name=$(read_output staticWebAppHostName)
+
+        {
+          echo "deployed=$deploy"
+          echo "deployment-name=$name"
+          echo "function-app-name=$function_app_name"
+          echo "function-app-host-name=$function_app_host_name"
+          echo "static-web-app-name=$static_web_app_name"
+          echo "static-web-app-host-name=$static_web_app_host_name"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ "$deploy" = "true" ]; then
+          verb="deployed"
+        else
+          verb="reused"
+        fi
+        {
+          echo "### Infrastructure (${RESOURCE_GROUP})"
+          echo ""
+          echo "- ${verb} \`${name}\` (${reason})"
+          echo "- Function App: \`${function_app_name}\`"
+          echo "- Static Web App: \`${static_web_app_host_name}\`"
+        } >> "$GITHUB_STEP_SUMMARY"

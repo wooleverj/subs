@@ -1,4 +1,6 @@
-import sql, { ISOLATION_LEVEL } from 'mssql'
+import sql from 'mssql'
+
+const { ISOLATION_LEVEL } = sql
 
 let poolPromise: Promise<sql.ConnectionPool> | undefined
 

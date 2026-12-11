@@ -217,12 +217,21 @@ position within the period and converted to a duration by `shiftPlaytime`.
 ## Deployment
 
 Deployment runs from `.github/workflows/deploy.yml` on pushes to `main` (or
-manually). Stages are ordered with `needs:`: build → infrastructure → API →
-migrations → SPA → smoke checks. Production uses a protected GitHub environment,
-so it waits for reviewer approval.
+manually). It builds once, then releases the same artifacts to **dev** and, after
+dev's smoke checks pass, to **production**. Each environment runs
+`.github/workflows/deploy-env.yml`: infrastructure → API → migrations → SPA →
+smoke checks. Production uses a protected GitHub environment, so it waits for
+reviewer approval; dev does not.
 
-One-time setup (federated credential, environment secrets, resource-group
-bootstrap) and rollback steps are documented in `docs/runbook.md`.
+Infrastructure (`infra/main.bicep` with `infra/environments/<env>.bicepparam`)
+deploys to an environment only when `infra/` changed since that environment's
+last successful infrastructure deployment, or on its first deploy, or when a
+manual run ticks **deploy_infra**. Otherwise the release reuses the existing
+resources.
+
+One-time setup (federated credentials, environment secrets, resource groups) and
+rollback (`rollback.yml`, for either environment) are documented in
+`docs/runbook.md`.
 
 ## More documentation
 

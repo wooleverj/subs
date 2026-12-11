@@ -7,6 +7,11 @@ import { mapPlayer } from '../lib/mappers'
 const PLAYER_COLUMNS =
   'Id AS id, TeamId AS teamId, Name AS name, Number AS number, Position AS position, IsArchived AS isArchived, UpdatedAt AS updatedAt'
 
+// SQL Server requires OUTPUT column references to be qualified with the
+// INSERTED pseudo-table; unqualified names raise "Invalid column name".
+const PLAYER_OUTPUT_COLUMNS =
+  'INSERTED.Id AS id, INSERTED.TeamId AS teamId, INSERTED.Name AS name, INSERTED.Number AS number, INSERTED.Position AS position, INSERTED.IsArchived AS isArchived, INSERTED.UpdatedAt AS updatedAt'
+
 async function ensureTeamExists(teamId: string): Promise<void> {
   const pool = await getPool()
   const result = await requestFor(pool)
@@ -65,7 +70,7 @@ export async function createPlayer(teamId: string, input: CreatePlayerInput): Pr
     .input('position', sql.NVarChar(1), input.position ?? null)
     .query(`
       INSERT INTO dbo.Players (Id, TeamId, Name, Number, Position, IsArchived)
-      OUTPUT ${PLAYER_COLUMNS}
+      OUTPUT ${PLAYER_OUTPUT_COLUMNS}
       VALUES (@id, @teamId, @name, @number, @position, 0)
     `)
 
@@ -94,7 +99,7 @@ export async function updatePlayer(id: string, input: UpdatePlayerInput): Promis
       UPDATE dbo.Players
       SET Name = @name, Number = @number, Position = @position,
           IsArchived = @isArchived, UpdatedAt = SYSUTCDATETIME()
-      OUTPUT ${PLAYER_COLUMNS}
+      OUTPUT ${PLAYER_OUTPUT_COLUMNS}
       WHERE Id = @id
     `)
 

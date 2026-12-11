@@ -5,8 +5,10 @@
 IF COL_LENGTH(N'dbo.Players', N'Position') IS NULL
 BEGIN
   ALTER TABLE dbo.Players ADD Position NVARCHAR(1) NULL;
-  ALTER TABLE dbo.Players ADD CONSTRAINT CK_Players_Position
-    CHECK (Position IS NULL OR Position IN (N'G', N'F', N'C'));
+  -- The batch is compiled before the column exists, so the constraint must be
+  -- added through dynamic SQL to defer name resolution to execution time.
+  EXEC(N'ALTER TABLE dbo.Players ADD CONSTRAINT CK_Players_Position
+    CHECK (Position IS NULL OR Position IN (N''G'', N''F'', N''C''));');
 END;
 
 -- Teams can carry default lineup settings that pre-fill Game Setup.
@@ -18,8 +20,8 @@ END;
 IF COL_LENGTH(N'dbo.Teams', N'DefaultLineupPriority') IS NULL
 BEGIN
   ALTER TABLE dbo.Teams ADD DefaultLineupPriority NVARCHAR(20) NULL;
-  ALTER TABLE dbo.Teams ADD CONSTRAINT CK_Teams_DefaultLineupPriority
-    CHECK (DefaultLineupPriority IS NULL OR DefaultLineupPriority IN (N'BALANCED', N'EQUAL_TIME', N'TEMPLATE'));
+  EXEC(N'ALTER TABLE dbo.Teams ADD CONSTRAINT CK_Teams_DefaultLineupPriority
+    CHECK (DefaultLineupPriority IS NULL OR DefaultLineupPriority IN (N''BALANCED'', N''EQUAL_TIME'', N''TEMPLATE''));');
 END;
 
 -- Games snapshot the template/priority at creation, and record real play times.
@@ -31,8 +33,8 @@ END;
 IF COL_LENGTH(N'dbo.Games', N'LineupPriority') IS NULL
 BEGIN
   ALTER TABLE dbo.Games ADD LineupPriority NVARCHAR(20) NULL;
-  ALTER TABLE dbo.Games ADD CONSTRAINT CK_Games_LineupPriority
-    CHECK (LineupPriority IS NULL OR LineupPriority IN (N'BALANCED', N'EQUAL_TIME', N'TEMPLATE'));
+  EXEC(N'ALTER TABLE dbo.Games ADD CONSTRAINT CK_Games_LineupPriority
+    CHECK (LineupPriority IS NULL OR LineupPriority IN (N''BALANCED'', N''EQUAL_TIME'', N''TEMPLATE''));');
 END;
 
 IF COL_LENGTH(N'dbo.Games', N'StartedAt') IS NULL
