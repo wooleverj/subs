@@ -1,56 +1,68 @@
-import sql from 'mssql'
+import pg from 'pg'
 
-const { ISOLATION_LEVEL } = sql
+const { Pool } = pg
 
-let poolPromise: Promise<sql.ConnectionPool> | undefined
+let pool: pg.Pool | undefined
 
-export function getPool(): Promise<sql.ConnectionPool> {
-  const connectionString = process.env.SQL_CONNECTION_STRING
+function getConnectionString(): string {
+  const connectionString = process.env.DATABASE_URL
   if (!connectionString) {
-    return Promise.reject(
-      new Error(
-        'SQL_CONNECTION_STRING is not configured. Add it to api/local.settings.json or the deployment app settings.',
-      ),
+    throw new Error(
+      'DATABASE_URL is not configured. Add it to .env or the Render service environment variables.',
     )
   }
+  return connectionString
+}
 
-  if (!poolPromise) {
-    poolPromise = new sql.ConnectionPool(connectionString)
-      .connect()
-      .catch(error => {
-        poolPromise = undefined
-        throw error
-      })
+function sslFor(connectionString: string): pg.PoolConfig['ssl'] {
+  return /(^|@|\/\/)(localhost|127\.0\.0\.1)(:|\/|$)/i.test(connectionString)
+    ? undefined
+    : { rejectUnauthorized: false }
+}
+
+export function getPool(): pg.Pool {
+  if (!pool) {
+    const connectionString = getConnectionString()
+    pool = new Pool({
+      connectionString,
+      ssl: sslFor(connectionString),
+      max: 10,
+    })
   }
-
-  return poolPromise
+  return pool
 }
 
 export async function closePool(): Promise<void> {
-  if (!poolPromise) return
-  const pool = await poolPromise
-  poolPromise = undefined
-  await pool.close()
+  if (!pool) return
+  const current = pool
+  pool = undefined
+  await current.end()
+}
+
+export type Queryable = pg.Pool | pg.PoolClient
+
+export function query<T extends pg.QueryResultRow = pg.QueryResultRow>(
+  target: Queryable,
+  text: string,
+  params: unknown[] = [],
+): Promise<pg.QueryResult<T>> {
+  return target.query<T>(text, params)
 }
 
 export async function withTransaction<T>(
-  pool: sql.ConnectionPool,
-  work: (transaction: sql.Transaction) => Promise<T>,
-  isolation: number = ISOLATION_LEVEL.READ_COMMITTED,
+  work: (client: pg.PoolClient) => Promise<T>,
+  isolation: 'READ COMMITTED' | 'REPEATABLE READ' = 'READ COMMITTED',
 ): Promise<T> {
-  const transaction = new sql.Transaction(pool)
-  await transaction.begin(isolation)
+  const client = await getPool().connect()
   try {
-    const result = await work(transaction)
-    await transaction.commit()
+    await client.query(`BEGIN ISOLATION LEVEL ${isolation}`)
+    const result = await work(client)
+    await client.query('COMMIT')
     return result
   } catch (error) {
-    await transaction.rollback()
+    await client.query('ROLLBACK').catch(() => undefined)
     throw error
+  } finally {
+    client.release()
   }
-}
-
-export function requestFor(target: sql.ConnectionPool | sql.Transaction): sql.Request {
-  // The constructor dispatches on the runtime type; the cast only picks a single overload.
-  return new sql.Request(target as sql.ConnectionPool)
 }

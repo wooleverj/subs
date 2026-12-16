@@ -1,95 +1,67 @@
-import sql from 'mssql'
 import type { CreateTeamInput, Team, UpdateTeamInput } from '@subs/shared'
-import { getPool, requestFor } from '../lib/db'
+import { getPool, query } from '../lib/db'
 import { ApiError } from '../lib/errors'
-import { mapTeam } from '../lib/mappers'
+import { mapTeam, type Row } from '../lib/mappers'
 
 const TEAM_COLUMNS = `
-  Id AS id, Name AS name, CreatedAt AS createdAt, UpdatedAt AS updatedAt,
-  DefaultLineupTemplateJson AS defaultLineupTemplateJson,
-  DefaultLineupPriority AS defaultLineupPriority
-`
-
-// SQL Server requires OUTPUT column references to be qualified with the
-// INSERTED pseudo-table; unqualified names raise "Invalid column name".
-const TEAM_OUTPUT_COLUMNS = `
-  INSERTED.Id AS id, INSERTED.Name AS name, INSERTED.CreatedAt AS createdAt, INSERTED.UpdatedAt AS updatedAt,
-  INSERTED.DefaultLineupTemplateJson AS defaultLineupTemplateJson,
-  INSERTED.DefaultLineupPriority AS defaultLineupPriority
+  id, name, created_at AS "createdAt", updated_at AS "updatedAt",
+  default_lineup_template_json AS "defaultLineupTemplateJson",
+  default_lineup_priority AS "defaultLineupPriority"
 `
 
 export async function createTeam(input: CreateTeamInput): Promise<Team> {
-  const pool = await getPool()
   const id = crypto.randomUUID()
-
-  const result = await requestFor(pool)
-    .input('id', sql.UniqueIdentifier, id)
-    .input('name', sql.NVarChar(200), input.name)
-    .query(`
-      INSERT INTO dbo.Teams (Id, Name)
-      OUTPUT ${TEAM_OUTPUT_COLUMNS}
-      VALUES (@id, @name)
-    `)
-
-  return mapTeam(result.recordset[0])
+  const result = await query<Row>(
+    getPool(),
+    `INSERT INTO dbo.teams (id, name) VALUES ($1, $2) RETURNING ${TEAM_COLUMNS}`,
+    [id, input.name],
+  )
+  return mapTeam(result.rows[0])
 }
 
 export async function updateTeam(id: string, input: UpdateTeamInput): Promise<Team> {
-  const pool = await getPool()
-  const request = requestFor(pool).input('id', sql.UniqueIdentifier, id)
-  const sets = ['UpdatedAt = SYSUTCDATETIME()']
+  const sets = ['updated_at = now()']
+  const params: unknown[] = []
 
   if (input.name !== undefined) {
-    request.input('name', sql.NVarChar(200), input.name)
-    sets.push('Name = @name')
+    params.push(input.name)
+    sets.push(`name = $${params.length}`)
   }
   if (input.defaultLineupTemplate !== undefined) {
-    request.input(
-      'defaultLineupTemplateJson',
-      sql.NVarChar(sql.MAX),
+    params.push(
       input.defaultLineupTemplate === null ? null : JSON.stringify(input.defaultLineupTemplate),
     )
-    sets.push('DefaultLineupTemplateJson = @defaultLineupTemplateJson')
+    sets.push(`default_lineup_template_json = $${params.length}::jsonb`)
   }
   if (input.defaultLineupPriority !== undefined) {
-    request.input('defaultLineupPriority', sql.NVarChar(20), input.defaultLineupPriority)
-    sets.push('DefaultLineupPriority = @defaultLineupPriority')
+    params.push(input.defaultLineupPriority)
+    sets.push(`default_lineup_priority = $${params.length}`)
   }
 
-  const result = await request.query(`
-    UPDATE dbo.Teams
-    SET ${sets.join(', ')}
-    OUTPUT ${TEAM_OUTPUT_COLUMNS}
-    WHERE Id = @id
-  `)
+  params.push(id)
+  const result = await query<Row>(
+    getPool(),
+    `UPDATE dbo.teams SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING ${TEAM_COLUMNS}`,
+    params,
+  )
 
-  if (!result.recordset[0]) {
+  if (!result.rows[0]) {
     throw ApiError.notFound('Team')
   }
-
-  return mapTeam(result.recordset[0])
+  return mapTeam(result.rows[0])
 }
 
 export async function deleteTeam(id: string): Promise<void> {
-  const pool = await getPool()
-  const result = await requestFor(pool)
-    .input('id', sql.UniqueIdentifier, id)
-    .query('DELETE FROM dbo.Teams WHERE Id = @id')
-
-  if (result.rowsAffected[0] === 0) {
+  const result = await query(getPool(), 'DELETE FROM dbo.teams WHERE id = $1', [id])
+  if (result.rowCount === 0) {
     throw ApiError.notFound('Team')
   }
 }
 
 export async function getTeam(id: string): Promise<Team> {
-  const pool = await getPool()
-  const result = await requestFor(pool)
-    .input('id', sql.UniqueIdentifier, id)
-    .query(`SELECT ${TEAM_COLUMNS} FROM dbo.Teams WHERE Id = @id`)
-
-  if (!result.recordset[0]) {
+  const result = await query<Row>(getPool(), `SELECT ${TEAM_COLUMNS} FROM dbo.teams WHERE id = $1`, [id])
+  if (!result.rows[0]) {
     throw ApiError.notFound('Team')
   }
-
-  return mapTeam(result.recordset[0])
+  return mapTeam(result.rows[0])
 }

@@ -1,20 +1,20 @@
 services:
-  sql:
-    image: mcr.microsoft.com/mssql/server:2022-latest
-    container_name: subs-sql
+  postgres:
+    image: postgres:17
+    container_name: subs-postgres
     environment:
-      ACCEPT_EULA: "Y"
-      MSSQL_SA_PASSWORD: "Your_password123"
-      MSSQL_PID: "Developer"
+      POSTGRES_USER: subs
+      POSTGRES_PASSWORD: subs
+      POSTGRES_DB: subs
     ports:
-      - "1433:1433"
+      - "5432:5432"
     volumes:
-      - subs-sql-data:/var/opt/mssql
+      - subs-postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q \"SELECT 1\" || exit 1"]
-      interval: 10s
+      test: ["CMD-SHELL", "pg_isready -U subs -d subs"]
+      interval: 5s
       timeout: 5s
       retries: 12
 
 volumes:
-  subs-sql-data:
+  subs-postgres-data:

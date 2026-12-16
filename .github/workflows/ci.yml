@@ -16,12 +16,29 @@ jobs:
   quality:
     name: Build and test
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: subs
+          POSTGRES_PASSWORD: subs
+          POSTGRES_DB: subs_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U subs -d subs_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://subs:subs@localhost:5432/subs_test
+      TEST_DATABASE_URL: postgres://subs:subs@localhost:5432/subs_test
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: npm
 
       - run: npm ci
@@ -46,28 +63,3 @@ jobs:
 
       - name: Bundle API
         run: npm run build:api
-
-      - name: Upload client artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: client-${{ github.sha }}
-          path: dist
-          retention-days: 7
-
-      - name: Upload API artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: api-${{ github.sha }}
-          path: api/deploy
-          retention-days: 7
-
-  infrastructure:
-    name: Compile Bicep
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Compile infrastructure
-        uses: azure/CLI@v2
-        with:
-          inlineScript: az bicep build --file infra/main.bicep --stdout > /dev/null

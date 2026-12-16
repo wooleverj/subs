@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
-import { loadMigrations, MssqlExecutor, runMigrations } from '../../db/migrate'
-import { closePool, getPool, requestFor } from './lib/db'
+import { runPostgresMigrations } from '../../db/postgres/migrate'
+import { closePool, getPool, query } from './lib/db'
 import { getBootstrap } from './repo/bootstrap'
 import { createTeam, deleteTeam, updateTeam } from './repo/teams'
 import { createPlayer, deletePlayer, updatePlayer } from './repo/players'
@@ -17,16 +17,16 @@ import {
 } from './repo/games'
 import type { GameState } from './repo/games'
 
-const connectionString = process.env.TEST_SQL_CONNECTION_STRING ?? process.env.SQL_CONNECTION_STRING
+const connectionString = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL
 const describeWithDatabase = connectionString ? describe : describe.skip
 
 if (connectionString) {
-  process.env.SQL_CONNECTION_STRING = connectionString
+  process.env.DATABASE_URL = connectionString
 }
 
 const migrationsDirectory = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
-  '../../db/migrations',
+  '../../db/postgres',
 )
 
 const createdTeamIds = new Set<string>()
@@ -48,15 +48,13 @@ function currentShift(state: GameState) {
   return shift
 }
 
-describeWithDatabase('API integration against SQL', () => {
+describeWithDatabase('API integration against PostgreSQL', () => {
   beforeAll(async () => {
-    const executor = new MssqlExecutor(connectionString as string)
-    await executor.connect()
-    try {
-      await runMigrations(executor, await loadMigrations(migrationsDirectory))
-    } finally {
-      await executor.close()
-    }
+    await runPostgresMigrations({
+      connectionString: connectionString as string,
+      directory: migrationsDirectory,
+      log: () => undefined,
+    })
   }, 60_000)
 
   afterAll(async () => {
@@ -67,9 +65,8 @@ describeWithDatabase('API integration against SQL', () => {
   })
 
   it('reports a reachable database', async () => {
-    const pool = await getPool()
-    const result = await requestFor(pool).query('SELECT 1 AS ok')
-    expect(result.recordset[0].ok).toBe(1)
+    const result = await query<{ ok: number }>(getPool(), 'SELECT 1 AS ok')
+    expect(result.rows[0].ok).toBe(1)
   })
 
   it('returns a stable bootstrap snapshot', async () => {

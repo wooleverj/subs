@@ -85,6 +85,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     response = await fetch(`${apiBase}${path}`, {
       ...init,
+      credentials: init?.credentials ?? 'same-origin',
       signal: controller.signal,
       headers: {
         ...(init?.body ? { 'content-type': 'application/json' } : {}),
@@ -118,6 +119,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   if (!response.ok) {
+    if (response.status === 401 && typeof window !== 'undefined' && !path.startsWith('/api/auth')) {
+      window.dispatchEvent(new Event('subs:unauthorized'))
+    }
     const errorBody = body as ErrorBody | undefined
     throw new ApiError(
       response.status,
@@ -128,6 +132,33 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return body as T
+}
+
+export interface AuthUser {
+  email: string
+}
+
+export interface AuthConfig {
+  googleClientId: string
+}
+
+export function getAuthConfig(): Promise<AuthConfig> {
+  return request<AuthConfig>('/api/auth/config')
+}
+
+export function getCurrentUser(): Promise<{ user: AuthUser }> {
+  return request<{ user: AuthUser }>('/api/auth/me')
+}
+
+export function signInWithGoogle(credential: string): Promise<{ user: AuthUser }> {
+  return request<{ user: AuthUser }>('/api/auth/google', {
+    method: 'POST',
+    body: JSON.stringify({ credential }),
+  })
+}
+
+export async function signOut(): Promise<void> {
+  await request('/api/auth/logout', { method: 'POST' })
 }
 
 export function getBootstrap(): Promise<BootstrapData> {

@@ -1,41 +1,30 @@
-import sql from 'mssql'
 import type { CreatePlayerInput, Player, UpdatePlayerInput } from '@subs/shared'
-import { getPool, requestFor } from '../lib/db'
+import { getPool, query } from '../lib/db'
 import { ApiError } from '../lib/errors'
-import { mapPlayer } from '../lib/mappers'
+import { mapPlayer, type Row } from '../lib/mappers'
 
-const PLAYER_COLUMNS =
-  'Id AS id, TeamId AS teamId, Name AS name, Number AS number, Position AS position, IsArchived AS isArchived, UpdatedAt AS updatedAt'
-
-// SQL Server requires OUTPUT column references to be qualified with the
-// INSERTED pseudo-table; unqualified names raise "Invalid column name".
-const PLAYER_OUTPUT_COLUMNS =
-  'INSERTED.Id AS id, INSERTED.TeamId AS teamId, INSERTED.Name AS name, INSERTED.Number AS number, INSERTED.Position AS position, INSERTED.IsArchived AS isArchived, INSERTED.UpdatedAt AS updatedAt'
+const PLAYER_COLUMNS = `
+  id, team_id AS "teamId", name, number, position,
+  is_archived AS "isArchived", updated_at AS "updatedAt"
+`
 
 async function ensureTeamExists(teamId: string): Promise<void> {
-  const pool = await getPool()
-  const result = await requestFor(pool)
-    .input('teamId', sql.UniqueIdentifier, teamId)
-    .query('SELECT 1 AS found FROM dbo.Teams WHERE Id = @teamId')
-
-  if (!result.recordset[0]) {
+  const result = await query(getPool(), 'SELECT 1 AS found FROM dbo.teams WHERE id = $1', [teamId])
+  if (!result.rows[0]) {
     throw ApiError.notFound('Team')
   }
 }
 
 async function ensureUniqueName(teamId: string, name: string, excludeId?: string): Promise<void> {
-  const pool = await getPool()
-  const request = requestFor(pool)
-    .input('teamId', sql.UniqueIdentifier, teamId)
-    .input('name', sql.NVarChar(100), name)
-  let where = 'TeamId = @teamId AND LOWER(Name) = LOWER(@name)'
+  const params: unknown[] = [teamId, name]
+  let sql = 'SELECT 1 AS found FROM dbo.players WHERE team_id = $1 AND lower(name) = lower($2)'
   if (excludeId) {
-    request.input('excludeId', sql.UniqueIdentifier, excludeId)
-    where += ' AND Id <> @excludeId'
+    params.push(excludeId)
+    sql += ` AND id <> $${params.length}`
   }
 
-  const result = await request.query(`SELECT 1 AS found FROM dbo.Players WHERE ${where}`)
-  if (result.recordset[0]) {
+  const result = await query(getPool(), sql, params)
+  if (result.rows[0]) {
     throw new ApiError(409, 'duplicate_player', 'A player with that name already exists on this team', {
       name: 'Player name must be unique on this team',
     })
@@ -43,38 +32,26 @@ async function ensureUniqueName(teamId: string, name: string, excludeId?: string
 }
 
 export async function getPlayer(id: string): Promise<Player> {
-  const pool = await getPool()
-  const result = await requestFor(pool)
-    .input('id', sql.UniqueIdentifier, id)
-    .query(`SELECT ${PLAYER_COLUMNS} FROM dbo.Players WHERE Id = @id`)
-
-  if (!result.recordset[0]) {
+  const result = await query<Row>(getPool(), `SELECT ${PLAYER_COLUMNS} FROM dbo.players WHERE id = $1`, [id])
+  if (!result.rows[0]) {
     throw ApiError.notFound('Player')
   }
-
-  return mapPlayer(result.recordset[0])
+  return mapPlayer(result.rows[0])
 }
 
 export async function createPlayer(teamId: string, input: CreatePlayerInput): Promise<Player> {
   await ensureTeamExists(teamId)
   await ensureUniqueName(teamId, input.name)
 
-  const pool = await getPool()
   const id = crypto.randomUUID()
-
-  const result = await requestFor(pool)
-    .input('id', sql.UniqueIdentifier, id)
-    .input('teamId', sql.UniqueIdentifier, teamId)
-    .input('name', sql.NVarChar(100), input.name)
-    .input('number', sql.TinyInt, input.number ?? null)
-    .input('position', sql.NVarChar(1), input.position ?? null)
-    .query(`
-      INSERT INTO dbo.Players (Id, TeamId, Name, Number, Position, IsArchived)
-      OUTPUT ${PLAYER_OUTPUT_COLUMNS}
-      VALUES (@id, @teamId, @name, @number, @position, 0)
-    `)
-
-  return mapPlayer(result.recordset[0])
+  const result = await query<Row>(
+    getPool(),
+    `INSERT INTO dbo.players (id, team_id, name, number, position, is_archived)
+     VALUES ($1, $2, $3, $4, $5, false)
+     RETURNING ${PLAYER_COLUMNS}`,
+    [id, teamId, input.name, input.number ?? null, input.position ?? null],
+  )
+  return mapPlayer(result.rows[0])
 }
 
 export async function updatePlayer(id: string, input: UpdatePlayerInput): Promise<Player> {
@@ -88,31 +65,23 @@ export async function updatePlayer(id: string, input: UpdatePlayerInput): Promis
     await ensureUniqueName(existing.teamId, nextName, id)
   }
 
-  const pool = await getPool()
-  const result = await requestFor(pool)
-    .input('id', sql.UniqueIdentifier, id)
-    .input('name', sql.NVarChar(100), nextName)
-    .input('number', sql.TinyInt, nextNumber)
-    .input('position', sql.NVarChar(1), nextPosition)
-    .input('isArchived', sql.Bit, nextArchived)
-    .query(`
-      UPDATE dbo.Players
-      SET Name = @name, Number = @number, Position = @position,
-          IsArchived = @isArchived, UpdatedAt = SYSUTCDATETIME()
-      OUTPUT ${PLAYER_OUTPUT_COLUMNS}
-      WHERE Id = @id
-    `)
-
-  return mapPlayer(result.recordset[0])
+  const result = await query<Row>(
+    getPool(),
+    `UPDATE dbo.players
+     SET name = $2, number = $3, position = $4, is_archived = $5, updated_at = now()
+     WHERE id = $1
+     RETURNING ${PLAYER_COLUMNS}`,
+    [id, nextName, nextNumber, nextPosition, nextArchived],
+  )
+  if (!result.rows[0]) {
+    throw ApiError.notFound('Player')
+  }
+  return mapPlayer(result.rows[0])
 }
 
 export async function deletePlayer(id: string): Promise<void> {
-  const pool = await getPool()
-  const result = await requestFor(pool)
-    .input('id', sql.UniqueIdentifier, id)
-    .query('DELETE FROM dbo.Players WHERE Id = @id')
-
-  if (result.rowsAffected[0] === 0) {
+  const result = await query(getPool(), 'DELETE FROM dbo.players WHERE id = $1', [id])
+  if (result.rowCount === 0) {
     throw ApiError.notFound('Player')
   }
 }

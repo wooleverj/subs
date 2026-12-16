@@ -1,8 +1,0 @@
-{
-  "IsEncrypted": false,
-  "Values": {
-    "FUNCTIONS_WORKER_RUNTIME": "node",
-    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
-    "SQL_CONNECTION_STRING": "Server=localhost,1433;Database=subs;User Id=sa;Password=Your_password123;TrustServerCertificate=true;Encrypt=false"
-  }
-}

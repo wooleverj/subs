@@ -9,17 +9,17 @@
   ],
   "scripts": {
     "dev": "vite",
-    "dev:api": "npm --workspace api run dev",
+    "dev:api": "node --watch --env-file-if-exists=.env --import tsx api/src/index.ts",
     "build": "tsc -b && vite build",
     "build:api": "npm --workspace api run build",
+    "start": "node api/dist/index.js",
     "lint": "eslint .",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:api": "npm --workspace api run test",
-    "db:migrate": "tsx db/migrate.ts",
-    "db:dry-run": "tsx db/migrate.ts --dry-run",
-    "db:migrate:postgres": "tsx db/postgres/migrate.ts"
+    "db:migrate:postgres": "tsx db/postgres/migrate.ts",
+    "db:dry-run:postgres": "tsx db/postgres/migrate.ts --dry-run"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.62.0",
@@ -28,7 +28,6 @@
     "lucide-react": "^1.14.0",
     "pdf-parse": "^2.4.5",
     "pdfjs-dist": "^5.4.296",
-    "pg": "^8.16.3",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
     "react-router-dom": "^7.15.0",

@@ -31,6 +31,11 @@ function parseIds(value: unknown): string[] {
   }
 }
 
+function jsonText(value: unknown, fallback: unknown): string {
+  if (typeof value === 'string') return value
+  return JSON.stringify(value ?? fallback)
+}
+
 const POSITIONS: Position[] = ['G', 'F', 'C']
 const PRIORITIES: LineupPriority[] = ['BALANCED', 'EQUAL_TIME', 'TEMPLATE']
 
@@ -110,7 +115,7 @@ export function mapShift(row: Row): Shift {
     segmentId: String(row.segmentId),
     startMinute: Number(row.startMinute),
     endMinute: Number(row.endMinute),
-    lineupJson: String(row.lineupJson),
+    lineupJson: jsonText(row.lineupJson, []),
     status: String(row.status) as Shift['status'],
   }
 }

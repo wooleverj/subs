@@ -6,20 +6,18 @@ shifts, make emergency injury substitutions, and rebalance the roster while
 completed shifts stay untouched.
 
 This version is **cloud-hosted and multi-user**: every team, roster, and game is
-shared through a central API. There are no user accounts in v1, so anyone with the
-URL can view and edit the shared data. See `docs/security.md`.
+shared through a central API. Sign-in is Google-only and limited to an email
+allowlist in Neon (`public.approved_users`); approved users share the application
+data. See `docs/security.md`.
 
 ## Architecture
 
 | Layer | Technology |
 | --- | --- |
-| Web app | React 19 + Vite 8 + Tailwind v4, hosted on Azure Static Web Apps (Standard) |
-| API | Azure Functions v4 (Node 20, Flex Consumption) linked to the Static Web App |
-| Data | Azure SQL Database serverless, reached through a private endpoint |
-| Secrets | Azure Key Vault referenced by the Function's managed identity |
+| Web app + API | React 19 + Vite 8 + Tailwind v4 served by an Express Node server on Render |
+| Data | Neon PostgreSQL |
+| Auth | Google Identity Services ID tokens + opaque server-side sessions |
 | Shared code | npm workspace `shared/` (types, Zod schemas, lineup algorithm) |
-| Monitoring | Application Insights + Log Analytics |
-| Infrastructure | Bicep in `infra/`, deployed by GitHub Actions with OIDC |
 
 Data lives only on the server. The app is **online-only for edits**: reads are
 fetched from the API and writes require connectivity. The PWA still installs and
@@ -28,23 +26,22 @@ precaches its shell, but it never serves stale API data.
 Repository layout:
 
 ```
-src/            React client
+src/            React client (auth gate + login screen)
 shared/         @subs/shared domain types, schemas, lineup algorithm
-api/            Azure Functions HTTP API (@subs/api)
-db/             SQL migrations and migration runner
-infra/          Bicep modules and environment parameters
-.github/        CI, deploy, and rollback workflows
-docs/           API reference, runbook, security, topology notes
+api/            Express HTTP server + PostgreSQL repositories (@subs/api)
+db/postgres/    PostgreSQL schema migrations and migration runner
+.github/        CI workflow
+docs/           API reference, security, and Render/Neon migration notes
 openspec/       Change proposal, design, specs, and tasks
+render.yaml     Render Web Service blueprint
 ```
 
 ## Prerequisites
 
-- Node.js 20
+- Node.js 22+
 - npm 10+
-- Docker Desktop (optional, for local SQL Server)
-- Azure Functions Core Tools v4 (`func`) for running the API locally
-- An Azure subscription for deployment
+- Docker Desktop (optional, for local PostgreSQL)
+- A Google OAuth Web client ID for sign-in (see `docs/migration/render-neon.md`)
 
 ## Local development
 
@@ -54,54 +51,60 @@ Install dependencies once from the repository root:
 npm install
 ```
 
-Start SQL Server, apply migrations, then run the API and client in separate
+Start PostgreSQL, apply migrations, then run the API and client in separate
 terminals.
 
 ```bash
-# 1. Local SQL Server
+# 1. Local PostgreSQL
 docker compose up -d
 
-# 2. Connection string for local work
+# 2. Connection string for local work (copy .env.example to .env)
 #    PowerShell
-$env:SQL_CONNECTION_STRING = "Server=localhost,1433;Database=subs;User Id=sa;Password=Your_password123;TrustServerCertificate=true;Encrypt=false"
+$env:DATABASE_URL = "postgres://subs:subs@localhost:5432/subs"
+$env:GOOGLE_CLIENT_ID = "<your Google OAuth web client ID>"
 
 # 3. Apply migrations
-npm run db:migrate
+npm run db:migrate:postgres
 
-# 4. API (http://localhost:7071)
-cp api/local.settings.example.json api/local.settings.json   # first time only
+# 4. Seed an approved email (first time only)
+#    INSERT INTO public.approved_users (id, email)
+#    VALUES (gen_random_uuid(), lower(trim('you@example.com')));
+
+# 5. API (http://localhost:3000)
 npm run dev:api
 
-# 5. Client (http://localhost:5173)
+# 6. Client (http://localhost:5173)
 npm run dev
 ```
 
-The Vite dev server proxies `/api` to `http://localhost:7071`, so no CORS
-configuration is needed.
+The Vite dev server proxies `/api` to `http://localhost:3000`, so no CORS
+configuration is needed. Add `http://localhost:5173` as an authorized JavaScript
+origin on the Google OAuth client.
 
 Useful commands:
 
 | Command | Purpose |
 | --- | --- |
 | `npm run dev` | Vite client dev server |
-| `npm run dev:api` | Azure Functions host |
+| `npm run dev:api` | Express API server (watch mode) |
 | `npm test` | Client + shared unit tests |
-| `npm run test:api` | API and migration tests |
+| `npm run test:api` | API unit + integration tests |
 | `npm run lint` | ESLint |
 | `npx tsc -b` | Client/shared type-check |
 | `npx tsc -p api/tsconfig.json` | API type-check |
 | `npm run build` | Production client build |
-| `npm run build:api` | Bundle the API into `api/deploy` |
-| `npm run db:migrate` | Apply pending migrations |
-| `npm run db:dry-run` | List pending migrations without applying |
+| `npm run build:api` | Bundle the API into `api/dist` |
+| `npm start` | Start the bundled production server |
+| `npm run db:migrate:postgres` | Apply pending PostgreSQL migrations |
+| `npm run db:dry-run:postgres` | List pending migrations without applying |
 
 ### Integration tests
 
-API integration tests need a disposable SQL database. They are skipped when no
-connection string is present.
+API integration tests need a disposable PostgreSQL database. They are skipped when
+no connection string is present.
 
 ```bash
-$env:TEST_SQL_CONNECTION_STRING = "Server=localhost,1433;Database=subs_test;User Id=sa;Password=Your_password123;TrustServerCertificate=true;Encrypt=false"
+$env:TEST_DATABASE_URL = "postgres://subs:subs@localhost:5432/subs_test"
 npm run test:api
 ```
 
@@ -109,11 +112,15 @@ npm run test:api
 
 | Variable | Where | Purpose |
 | --- | --- | --- |
-| `SQL_CONNECTION_STRING` | API app settings / `api/local.settings.json` | SQL connection. In Azure this is a Key Vault reference. |
-| `MIGRATE_KEY` | API app settings / pipeline secret | Shared secret for the in-VNet migration endpoint. |
-| `VITE_API_BASE_URL` | Client build (optional) | Overrides the API base URL. Leave unset when the API is linked to the Static Web App. |
+| `DATABASE_URL` | API environment | Neon pooled PostgreSQL connection string. |
+| `DIRECT_DATABASE_URL` | Migration shell only | Unpooled Neon connection string used by the migration runner. |
+| `GOOGLE_CLIENT_ID` | API environment | Google OAuth web client ID; also served to the login screen. |
+| `APP_ORIGIN` | API environment | Canonical app origin for CSRF checks and Secure cookie decisions. |
+| `NODE_ENV` | API environment | `production` on Render. |
+| `PORT` | API environment | Listen port (Render sets it; defaults to 3000 locally). |
+| `VITE_API_BASE_URL` | Client build (optional) | Overrides the API base URL. Leave unset for same-origin hosting. |
 
-Never commit `api/local.settings.json` or real secrets.
+Never commit `.env` or real secrets.
 
 ## How it works
 
@@ -216,26 +223,14 @@ position within the period and converted to a duration by `shiftPlaytime`.
 
 ## Deployment
 
-Deployment runs from `.github/workflows/deploy.yml` on pushes to `main` (or
-manually). It builds once, then releases the same artifacts to **dev** and, after
-dev's smoke checks pass, to **production**. Each environment runs
-`.github/workflows/deploy-env.yml`: infrastructure → API → migrations → SPA →
-smoke checks. Production uses a protected GitHub environment, so it waits for
-reviewer approval; dev does not.
-
-Infrastructure (`infra/main.bicep` with `infra/environments/<env>.bicepparam`)
-deploys to an environment only when `infra/` changed since that environment's
-last successful infrastructure deployment, or on its first deploy, or when a
-manual run ticks **deploy_infra**. Otherwise the release reuses the existing
-resources.
-
-One-time setup (federated credentials, environment secrets, resource groups) and
-rollback (`rollback.yml`, for either environment) are documented in
-`docs/runbook.md`.
+Subs is deployed as a single free Render Web Service backed by a free Neon
+PostgreSQL database. `render.yaml` defines the build (`npm ci`, client build, API
+bundle), start command, and `/api/health` health check. Secrets and origins are
+configured in the Render dashboard. See `docs/migration/render-neon.md` for the
+one-time Neon, Google OAuth, allowlist, and Render setup steps.
 
 ## More documentation
 
 - `docs/api.md` — HTTP endpoints and payloads
-- `docs/runbook.md` — deploy, smoke checks, backup/restore, rollback, cost
-- `docs/security.md` — accepted v1 risks and the future auth path
-- `docs/azure-topology.md` — hosting topology and regional notes
+- `docs/migration/render-neon.md` — Render + Neon + Google auth migration plan and setup
+- `docs/security.md` — security model (Google sign-in, allowlist, sessions, CSRF)

@@ -1,6 +1,6 @@
 # API reference
 
-Base URL: `/api` (through the Static Web App) or `http://localhost:7071/api`
+Base URL: `/api` (same origin as the Render-hosted SPA) or `http://localhost:3000/api`
 locally.
 
 All responses are JSON. Errors use a consistent shape:
@@ -21,19 +21,48 @@ All responses are JSON. Errors use a consistent shape:
 | 201 | Created |
 | 204 | No content (delete) |
 | 400 | Validation or bad request |
-| 401 | Missing/invalid migration key |
+| 401 | Missing, expired, or invalid session |
+| 403 | Email not approved or disallowed request origin |
 | 404 | Resource not found |
 | 409 | Illegal state transition |
 | 503 | Database or configuration unavailable |
 
-There is no authentication in v1. Every endpoint is anonymous.
+## Authentication
+
+All endpoints except `/api/health`, `/api/auth/config`, `/api/auth/google`, and
+`/api/auth/logout` require a valid `subs_session` cookie. The cookie is set by
+`POST /api/auth/google` as Secure/HttpOnly/SameSite=Lax; only a SHA-256 hash of
+the opaque token is stored in `public.sessions`.
+
+State-changing requests (`POST`, `PATCH`, `PUT`, `DELETE`) must carry an `Origin`
+header matching `APP_ORIGIN`.
+
+### `GET /api/auth/config`
+
+Public. Returns `200 {"googleClientId":"<client-id>"}` for the Google Identity
+Services button.
+
+### `POST /api/auth/google`
+
+Public. Body: `{"credential":"<Google ID token>"}`. Verifies the token with
+Google, checks `email_verified`, normalizes the email, and requires a match in
+`public.approved_users`. Returns `200 {"user":{"email":"..."}}` and sets the
+session cookie. Returns `403` with code `not_approved` for unknown emails.
+
+### `GET /api/auth/me`
+
+Requires session. Returns `200 {"user":{"email":"..."}}`.
+
+### `POST /api/auth/logout`
+
+Revokes the current session row (if present) and clears the cookie. Returns `204`.
 
 ## Shared read
 
 ### `GET /api/health`
 
-Returns `200 {"status":"ok","database":"ok"}` when SQL is reachable, otherwise
-`503` with an `unavailable` error.
+Public (used by Render's health check). Returns `200 {"status":"ok","database":"ok"}`
+when PostgreSQL is reachable, otherwise `503` with an `unavailable` error.
 
 ### `GET /api/bootstrap`
 
@@ -185,16 +214,11 @@ shifts are recalculated; completed shifts and prior playtime are preserved.
 
 ## Operations
 
-### `POST /api/migrations/apply`
-
-Applies pending SQL migrations. Requires header `x-migrate-key` matching the
-`MIGRATE_KEY` app setting. Returns `200 {"applied":["001"]}` (or an empty list).
-The endpoint is only useful inside the VNet, where the SQL private endpoint is
-reachable; it returns `404` when `MIGRATE_KEY` is not configured. Routes under
-the Function host's built-in `admin/` prefix are rejected, hence this path.
+Migrations run out-of-band with `npm run db:migrate:postgres` (using
+`DIRECT_DATABASE_URL` / `DATABASE_URL`), not through an HTTP endpoint.
 
 ## Concurrency
 
 Writes are last-write-wins. Two users editing the same game will overwrite each
-other; refresh (`GET /api/bootstrap`) to see the current shared state. This is
-accepted for the unauthenticated v1 and is revisited with user accounts.
+other; refresh (`GET /api/bootstrap`) to see the current shared state. All
+approved users share the same dataset; there is no per-user ownership.

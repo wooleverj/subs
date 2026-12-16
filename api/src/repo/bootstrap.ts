@@ -1,65 +1,74 @@
-import sql from 'mssql'
 import type { BootstrapData } from '@subs/shared'
-import { getPool, requestFor, withTransaction } from '../lib/db'
+import { query, withTransaction } from '../lib/db'
 import { mapGame, mapPlayer, mapSegment, mapShift, mapShiftSplit, mapTeam, type Row } from '../lib/mappers'
 
-const { ISOLATION_LEVEL } = sql
+const TEAMS_QUERY = `
+SELECT id, name, created_at AS "createdAt", updated_at AS "updatedAt",
+       default_lineup_template_json AS "defaultLineupTemplateJson",
+       default_lineup_priority AS "defaultLineupPriority"
+FROM dbo.teams
+ORDER BY name
+`
 
-const BOOTSTRAP_QUERY = `
-SELECT Id AS id, Name AS name, CreatedAt AS createdAt, UpdatedAt AS updatedAt,
-       DefaultLineupTemplateJson AS defaultLineupTemplateJson,
-       DefaultLineupPriority AS defaultLineupPriority
-FROM dbo.Teams
-ORDER BY Name;
+const PLAYERS_QUERY = `
+SELECT id, team_id AS "teamId", name, number, position,
+       is_archived AS "isArchived", updated_at AS "updatedAt"
+FROM dbo.players
+ORDER BY name
+`
 
-SELECT Id AS id, TeamId AS teamId, Name AS name, Number AS number, Position AS position,
-       IsArchived AS isArchived, UpdatedAt AS updatedAt
-FROM dbo.Players
-ORDER BY Name;
+const GAMES_QUERY = `
+SELECT id, team_id AS "teamId", name, active_player_ids_json AS "activePlayerIdsJson",
+       injured_player_ids_json AS "injuredPlayerIdsJson", structure,
+       duration_minutes AS "durationMinutes", substitution_interval_minutes AS "substitutionIntervalMinutes",
+       max_consecutive_shifts AS "maxConsecutiveShifts", status,
+       created_at AS "createdAt", updated_at AS "updatedAt",
+       started_at AS "startedAt", completed_at AS "completedAt",
+       lineup_template_json AS "lineupTemplateJson", lineup_priority AS "lineupPriority"
+FROM dbo.games
+ORDER BY created_at
+`
 
-SELECT Id AS id, TeamId AS teamId, Name AS name, ActivePlayerIdsJson AS activePlayerIdsJson,
-       InjuredPlayerIdsJson AS injuredPlayerIdsJson, Structure AS structure, DurationMinutes AS durationMinutes,
-       SubstitutionIntervalMinutes AS substitutionIntervalMinutes, MaxConsecutiveShifts AS maxConsecutiveShifts,
-       Status AS status, CreatedAt AS createdAt, UpdatedAt AS updatedAt,
-       StartedAt AS startedAt, CompletedAt AS completedAt,
-       LineupTemplateJson AS lineupTemplateJson, LineupPriority AS lineupPriority
-FROM dbo.Games
-ORDER BY CreatedAt;
+const SEGMENTS_QUERY = `
+SELECT id, game_id AS "gameId", number, label, status
+FROM dbo.segments
+ORDER BY game_id, number
+`
 
-SELECT Id AS id, GameId AS gameId, Number AS number, Label AS label, Status AS status
-FROM dbo.Segments
-ORDER BY GameId, Number;
+const SHIFTS_QUERY = `
+SELECT id, game_id AS "gameId", segment_id AS "segmentId", start_minute AS "startMinute",
+       end_minute AS "endMinute", lineup_json AS "lineupJson", status
+FROM dbo.shifts
+ORDER BY game_id, start_minute
+`
 
-SELECT Id AS id, GameId AS gameId, SegmentId AS segmentId, StartMinute AS startMinute, EndMinute AS endMinute,
-       LineupJson AS lineupJson, Status AS status
-FROM dbo.Shifts
-ORDER BY GameId, StartMinute;
-
-SELECT ss.Id AS id, ss.ShiftId AS shiftId, ss.Minute AS minute, ss.PlayerOutId AS playerOutId, ss.PlayerInId AS playerInId
-FROM dbo.ShiftSplits ss
-INNER JOIN dbo.Shifts s ON s.Id = ss.ShiftId
-ORDER BY ss.ShiftId, ss.Minute;
+const SHIFT_SPLITS_QUERY = `
+SELECT ss.id, ss.shift_id AS "shiftId", ss.minute, ss.player_out_id AS "playerOutId",
+       ss.player_in_id AS "playerInId"
+FROM dbo.shift_splits ss
+INNER JOIN dbo.shifts s ON s.id = ss.shift_id
+ORDER BY ss.shift_id, ss.minute
 `
 
 export async function getBootstrap(): Promise<BootstrapData> {
-  const pool = await getPool()
+  return withTransaction(async client => {
+    const [teamsResult, playersResult, gamesResult, segmentsResult, shiftsResult, splitsResult] =
+      await Promise.all([
+        query<Row>(client, TEAMS_QUERY),
+        query<Row>(client, PLAYERS_QUERY),
+        query<Row>(client, GAMES_QUERY),
+        query<Row>(client, SEGMENTS_QUERY),
+        query<Row>(client, SHIFTS_QUERY),
+        query<Row>(client, SHIFT_SPLITS_QUERY),
+      ])
 
-  return withTransaction(
-    pool,
-    async transaction => {
-      const result = await requestFor(transaction).query(BOOTSTRAP_QUERY)
-      const [teams, players, games, segments, shifts, shiftSplits] =
-        result.recordsets as Row[][]
-
-      return {
-        teams: teams.map(mapTeam),
-        players: players.map(mapPlayer),
-        games: games.map(mapGame),
-        segments: segments.map(mapSegment),
-        shifts: shifts.map(mapShift),
-        shiftSplits: shiftSplits.map(mapShiftSplit),
-      }
-    },
-    ISOLATION_LEVEL.REPEATABLE_READ,
-  )
+    return {
+      teams: teamsResult.rows.map(mapTeam),
+      players: playersResult.rows.map(mapPlayer),
+      games: gamesResult.rows.map(mapGame),
+      segments: segmentsResult.rows.map(mapSegment),
+      shifts: shiftsResult.rows.map(mapShift),
+      shiftSplits: splitsResult.rows.map(mapShiftSplit),
+    }
+  }, 'REPEATABLE READ')
 }

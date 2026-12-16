@@ -1,4 +1,3 @@
-import sql from 'mssql'
 import {
   computeTimelineState,
   generateLineups,
@@ -13,11 +12,10 @@ import {
   type ShiftSplit,
   type UpdateRosterInput,
 } from '@subs/shared'
-import { getPool, requestFor, withTransaction } from '../lib/db'
+import type pg from 'pg'
+import { getPool, query, withTransaction, type Queryable } from '../lib/db'
 import { ApiError } from '../lib/errors'
-import { mapGame, mapSegment, mapShift, mapShiftSplit } from '../lib/mappers'
-
-type Target = sql.ConnectionPool | sql.Transaction
+import { mapGame, mapSegment, mapShift, mapShiftSplit, type Row } from '../lib/mappers'
 
 export interface GameState {
   game: Game
@@ -43,77 +41,82 @@ interface PlannedShift {
 }
 
 const GAME_COLUMNS = `
-  Id AS id, TeamId AS teamId, Name AS name, ActivePlayerIdsJson AS activePlayerIdsJson,
-  InjuredPlayerIdsJson AS injuredPlayerIdsJson, Structure AS structure, DurationMinutes AS durationMinutes,
-  SubstitutionIntervalMinutes AS substitutionIntervalMinutes, MaxConsecutiveShifts AS maxConsecutiveShifts,
-  Status AS status, CreatedAt AS createdAt, UpdatedAt AS updatedAt,
-  StartedAt AS startedAt, CompletedAt AS completedAt,
-  LineupTemplateJson AS lineupTemplateJson, LineupPriority AS lineupPriority
+  id, team_id AS "teamId", name, active_player_ids_json AS "activePlayerIdsJson",
+  injured_player_ids_json AS "injuredPlayerIdsJson", structure, duration_minutes AS "durationMinutes",
+  substitution_interval_minutes AS "substitutionIntervalMinutes",
+  max_consecutive_shifts AS "maxConsecutiveShifts", status,
+  created_at AS "createdAt", updated_at AS "updatedAt",
+  started_at AS "startedAt", completed_at AS "completedAt",
+  lineup_template_json AS "lineupTemplateJson", lineup_priority AS "lineupPriority"
 `
 
-export async function getGameState(target: Target, gameId: string): Promise<GameState> {
-  const gameResult = await requestFor(target)
-    .input('gameId', sql.UniqueIdentifier, gameId)
-    .query(`SELECT ${GAME_COLUMNS} FROM dbo.Games WHERE Id = @gameId`)
-
-  if (!gameResult.recordset[0]) {
+export async function getGameState(target: Queryable, gameId: string): Promise<GameState> {
+  const gameResult = await query<Row>(target, `SELECT ${GAME_COLUMNS} FROM dbo.games WHERE id = $1`, [
+    gameId,
+  ])
+  if (!gameResult.rows[0]) {
     throw ApiError.notFound('Game')
   }
 
-  const segmentsResult = await requestFor(target)
-    .input('gameId', sql.UniqueIdentifier, gameId)
-    .query(`
-      SELECT Id AS id, GameId AS gameId, Number AS number, Label AS label, Status AS status
-      FROM dbo.Segments
-      WHERE GameId = @gameId
-      ORDER BY Number
-    `)
+  const segmentsResult = await query<Row>(
+    target,
+    `SELECT id, game_id AS "gameId", number, label, status
+     FROM dbo.segments
+     WHERE game_id = $1
+     ORDER BY number`,
+    [gameId],
+  )
 
-  const shiftsResult = await requestFor(target)
-    .input('gameId', sql.UniqueIdentifier, gameId)
-    .query(`
-      SELECT s.Id AS id, s.GameId AS gameId, s.SegmentId AS segmentId, s.StartMinute AS startMinute,
-             s.EndMinute AS endMinute, s.LineupJson AS lineupJson, s.Status AS status
-      FROM dbo.Shifts s
-      INNER JOIN dbo.Segments seg ON seg.Id = s.SegmentId
-      WHERE s.GameId = @gameId
-      ORDER BY seg.Number, s.StartMinute
-    `)
+  const shiftsResult = await query<Row>(
+    target,
+    `SELECT s.id, s.game_id AS "gameId", s.segment_id AS "segmentId",
+            s.start_minute AS "startMinute", s.end_minute AS "endMinute",
+            s.lineup_json AS "lineupJson", s.status
+     FROM dbo.shifts s
+     INNER JOIN dbo.segments seg ON seg.id = s.segment_id
+     WHERE s.game_id = $1
+     ORDER BY seg.number, s.start_minute`,
+    [gameId],
+  )
 
-  const splitsResult = await requestFor(target)
-    .input('gameId', sql.UniqueIdentifier, gameId)
-    .query(`
-      SELECT ss.Id AS id, ss.ShiftId AS shiftId, ss.Minute AS minute,
-             ss.PlayerOutId AS playerOutId, ss.PlayerInId AS playerInId
-      FROM dbo.ShiftSplits ss
-      INNER JOIN dbo.Shifts s ON s.Id = ss.ShiftId
-      WHERE s.GameId = @gameId
-      ORDER BY ss.ShiftId, ss.Minute
-    `)
+  const splitsResult = await query<Row>(
+    target,
+    `SELECT ss.id, ss.shift_id AS "shiftId", ss.minute,
+            ss.player_out_id AS "playerOutId", ss.player_in_id AS "playerInId"
+     FROM dbo.shift_splits ss
+     INNER JOIN dbo.shifts s ON s.id = ss.shift_id
+     WHERE s.game_id = $1
+     ORDER BY ss.shift_id, ss.minute`,
+    [gameId],
+  )
 
   return {
-    game: mapGame(gameResult.recordset[0]),
-    segments: segmentsResult.recordset.map(mapSegment),
-    shifts: shiftsResult.recordset.map(mapShift),
-    shiftSplits: splitsResult.recordset.map(mapShiftSplit),
+    game: mapGame(gameResult.rows[0]),
+    segments: segmentsResult.rows.map(mapSegment),
+    shifts: shiftsResult.rows.map(mapShift),
+    shiftSplits: splitsResult.rows.map(mapShiftSplit),
   }
 }
 
-async function getTeamPlayers(teamId: string): Promise<Map<string, TeamPlayer>> {
-  const pool = await getPool()
-  const result = await requestFor(pool)
-    .input('teamId', sql.UniqueIdentifier, teamId)
-    .query('SELECT Id AS id, Position AS position, IsArchived AS isArchived FROM dbo.Players WHERE TeamId = @teamId')
+async function getTeamPlayers(target: Queryable, teamId: string): Promise<Map<string, TeamPlayer>> {
+  const result = await query<Row>(
+    target,
+    'SELECT id, position, is_archived AS "isArchived" FROM dbo.players WHERE team_id = $1',
+    [teamId],
+  )
 
   return new Map(
-    result.recordset.map((row: { id: string; position: string | null; isArchived: boolean }) => [
-      String(row.id),
-      {
-        id: String(row.id),
-        isArchived: Boolean(row.isArchived),
-        position: row.position === 'G' || row.position === 'F' || row.position === 'C' ? row.position : undefined,
-      },
-    ]),
+    result.rows.map(row => {
+      const position = row.position
+      return [
+        String(row.id),
+        {
+          id: String(row.id),
+          isArchived: Boolean(row.isArchived),
+          position: position === 'G' || position === 'F' || position === 'C' ? position : undefined,
+        },
+      ]
+    }),
   )
 }
 
@@ -196,50 +199,46 @@ function buildShifts(
   return shifts
 }
 
-async function insertShift(transaction: sql.Transaction, shift: PlannedShift): Promise<void> {
-  await requestFor(transaction)
-    .input('id', sql.UniqueIdentifier, shift.id)
-    .input('gameId', sql.UniqueIdentifier, shift.gameId)
-    .input('segmentId', sql.UniqueIdentifier, shift.segmentId)
-    .input('startMinute', sql.Int, shift.startMinute)
-    .input('endMinute', sql.Int, shift.endMinute)
-    .input('lineupJson', sql.NVarChar(sql.MAX), shift.lineupJson)
-    .input('status', sql.NVarChar(20), shift.status)
-    .query(`
-      INSERT INTO dbo.Shifts (Id, GameId, SegmentId, StartMinute, EndMinute, LineupJson, Status)
-      VALUES (@id, @gameId, @segmentId, @startMinute, @endMinute, @lineupJson, @status)
-    `)
+async function insertShift(client: pg.PoolClient, shift: PlannedShift): Promise<void> {
+  await query(
+    client,
+    `INSERT INTO dbo.shifts
+       (id, game_id, segment_id, start_minute, end_minute, lineup_json, status)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
+    [
+      shift.id,
+      shift.gameId,
+      shift.segmentId,
+      shift.startMinute,
+      shift.endMinute,
+      shift.lineupJson,
+      shift.status,
+    ],
+  )
 }
 
-async function insertSegments(transaction: sql.Transaction, segments: Segment[]): Promise<void> {
+async function insertSegments(client: pg.PoolClient, segments: Segment[]): Promise<void> {
   for (const segment of segments) {
-    await requestFor(transaction)
-      .input('id', sql.UniqueIdentifier, segment.id)
-      .input('gameId', sql.UniqueIdentifier, segment.gameId)
-      .input('number', sql.Int, segment.number)
-      .input('label', sql.NVarChar(20), segment.label)
-      .input('status', sql.NVarChar(20), segment.status)
-      .query(`
-        INSERT INTO dbo.Segments (Id, GameId, Number, Label, Status)
-        VALUES (@id, @gameId, @number, @label, @status)
-      `)
+    await query(
+      client,
+      `INSERT INTO dbo.segments (id, game_id, number, label, status)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [segment.id, segment.gameId, segment.number, segment.label, segment.status],
+    )
   }
 }
 
-async function touchGame(target: Target, gameId: string): Promise<void> {
-  await requestFor(target)
-    .input('gameId', sql.UniqueIdentifier, gameId)
-    .query('UPDATE dbo.Games SET UpdatedAt = SYSUTCDATETIME() WHERE Id = @gameId')
+async function touchGame(target: Queryable, gameId: string): Promise<void> {
+  await query(target, 'UPDATE dbo.games SET updated_at = now() WHERE id = $1', [gameId])
 }
 
 export async function createGame(teamId: string, input: CreateGameInput): Promise<GameState> {
-  const playerMap = await getTeamPlayers(teamId)
+  const playerMap = await getTeamPlayers(getPool(), teamId)
   if (playerMap.size === 0) {
     throw ApiError.notFound('Team')
   }
   validateActivePlayers(playerMap, input.activePlayerIds)
 
-  const pool = await getPool()
   const gameId = crypto.randomUUID()
   const segments = buildSegments(gameId, input.structure)
   const positionConfig = buildPositionConfig(input, playerMap, 'create')
@@ -255,51 +254,46 @@ export async function createGame(teamId: string, input: CreateGameInput): Promis
   )
   const shifts = buildShifts(gameId, segments, lineups)
 
-  return withTransaction(pool, async transaction => {
-    await requestFor(transaction)
-      .input('id', sql.UniqueIdentifier, gameId)
-      .input('teamId', sql.UniqueIdentifier, teamId)
-      .input('name', sql.NVarChar(200), input.name)
-      .input('activePlayerIdsJson', sql.NVarChar(sql.MAX), JSON.stringify(input.activePlayerIds))
-      .input('injuredPlayerIdsJson', sql.NVarChar(sql.MAX), JSON.stringify([]))
-      .input('structure', sql.NVarChar(20), input.structure)
-      .input('durationMinutes', sql.Int, input.durationMinutes)
-      .input('substitutionIntervalMinutes', sql.Int, input.substitutionIntervalMinutes)
-      .input('maxConsecutiveShifts', sql.Int, input.maxConsecutiveShifts)
-      .input(
-        'lineupTemplateJson',
-        sql.NVarChar(sql.MAX),
+  return withTransaction(async client => {
+    await query(
+      client,
+      `INSERT INTO dbo.games
+         (id, team_id, name, active_player_ids_json, injured_player_ids_json, structure,
+          duration_minutes, substitution_interval_minutes, max_consecutive_shifts, status,
+          lineup_template_json, lineup_priority)
+       VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, 'DRAFT', $10::jsonb, $11)`,
+      [
+        gameId,
+        teamId,
+        input.name,
+        JSON.stringify(input.activePlayerIds),
+        JSON.stringify([]),
+        input.structure,
+        input.durationMinutes,
+        input.substitutionIntervalMinutes,
+        input.maxConsecutiveShifts,
         input.lineupTemplate ? JSON.stringify(input.lineupTemplate) : null,
-      )
-      .input('lineupPriority', sql.NVarChar(20), input.lineupPriority ?? null)
-      .query(`
-        INSERT INTO dbo.Games (Id, TeamId, Name, ActivePlayerIdsJson, InjuredPlayerIdsJson, Structure,
-                               DurationMinutes, SubstitutionIntervalMinutes, MaxConsecutiveShifts, Status,
-                               LineupTemplateJson, LineupPriority)
-        VALUES (@id, @teamId, @name, @activePlayerIdsJson, @injuredPlayerIdsJson, @structure,
-                @durationMinutes, @substitutionIntervalMinutes, @maxConsecutiveShifts, N'DRAFT',
-                @lineupTemplateJson, @lineupPriority)
-      `)
+        input.lineupPriority ?? null,
+      ],
+    )
 
-    await insertSegments(transaction, segments)
+    await insertSegments(client, segments)
     for (const shift of shifts) {
-      await insertShift(transaction, shift)
+      await insertShift(client, shift)
     }
 
-    return getGameState(transaction, gameId)
+    return getGameState(client, gameId)
   })
 }
 
 export async function reshuffleGame(gameId: string): Promise<GameState> {
-  const pool = await getPool()
-
-  return withTransaction(pool, async transaction => {
-    const state = await getGameState(transaction, gameId)
+  return withTransaction(async client => {
+    const state = await getGameState(client, gameId)
     if (state.game.status !== 'DRAFT') {
       throw ApiError.conflict('Only draft games can be reshuffled')
     }
 
-    const playerMap = await getTeamPlayers(state.game.teamId)
+    const playerMap = await getTeamPlayers(client, state.game.teamId)
     const positionConfig = buildPositionConfig(state.game, playerMap, 'midgame')
     const lineups = generateLineups(
       state.game.activePlayerIds,
@@ -313,61 +307,56 @@ export async function reshuffleGame(gameId: string): Promise<GameState> {
     )
     const shifts = buildShifts(gameId, state.segments, lineups)
 
-    await requestFor(transaction).input('gameId', sql.UniqueIdentifier, gameId).query('DELETE FROM dbo.Shifts WHERE GameId = @gameId')
+    await query(client, 'DELETE FROM dbo.shifts WHERE game_id = $1', [gameId])
     for (const shift of shifts) {
-      await insertShift(transaction, shift)
+      await insertShift(client, shift)
     }
-    await touchGame(transaction, gameId)
+    await touchGame(client, gameId)
 
-    return getGameState(transaction, gameId)
+    return getGameState(client, gameId)
   })
 }
 
 export async function startGame(gameId: string): Promise<GameState> {
-  const pool = await getPool()
-
-  return withTransaction(pool, async transaction => {
-    const state = await getGameState(transaction, gameId)
+  return withTransaction(async client => {
+    const state = await getGameState(client, gameId)
     if (state.game.status === 'COMPLETED') {
       throw ApiError.conflict('Completed games cannot be restarted')
     }
 
     if (state.game.status === 'DRAFT') {
-      await requestFor(transaction)
-        .input('gameId', sql.UniqueIdentifier, gameId)
-        .query(`
-          UPDATE dbo.Games
-          SET Status = N'ACTIVE', StartedAt = COALESCE(StartedAt, SYSUTCDATETIME()),
-              UpdatedAt = SYSUTCDATETIME()
-          WHERE Id = @gameId
-        `)
+      await query(
+        client,
+        `UPDATE dbo.games
+         SET status = 'ACTIVE', started_at = COALESCE(started_at, now()), updated_at = now()
+         WHERE id = $1`,
+        [gameId],
+      )
 
       const firstSegment = state.segments[0]
       if (firstSegment) {
-        await setSegmentStatus(transaction, firstSegment.id, 'IN_PROGRESS')
+        await setSegmentStatus(client, firstSegment.id, 'IN_PROGRESS')
         const firstShift = state.shifts.find(shift => shift.segmentId === firstSegment.id)
         if (firstShift) {
-          await setShiftStatus(transaction, firstShift.id, 'CURRENT')
+          await setShiftStatus(client, firstShift.id, 'CURRENT')
         }
       }
     } else if (!state.shifts.some(shift => shift.status === 'CURRENT')) {
       const firstPending = state.shifts.find(shift => shift.status === 'PENDING')
       if (firstPending) {
-        await setSegmentStatus(transaction, firstPending.segmentId, 'IN_PROGRESS')
-        await setShiftStatus(transaction, firstPending.id, 'CURRENT')
+        await setSegmentStatus(client, firstPending.segmentId, 'IN_PROGRESS')
+        await setShiftStatus(client, firstPending.id, 'CURRENT')
       }
     }
 
-    await touchGame(transaction, gameId)
-    return getGameState(transaction, gameId)
+    await touchGame(client, gameId)
+    return getGameState(client, gameId)
   })
 }
 
 export async function advanceShift(gameId: string): Promise<GameState> {
-  const pool = await getPool()
-
-  return withTransaction(pool, async transaction => {
-    const state = await getGameState(transaction, gameId)
+  return withTransaction(async client => {
+    const state = await getGameState(client, gameId)
     if (state.game.status !== 'ACTIVE') {
       throw ApiError.conflict('Only active games can advance')
     }
@@ -377,7 +366,7 @@ export async function advanceShift(gameId: string): Promise<GameState> {
       throw ApiError.conflict('There is no current shift to complete')
     }
 
-    await setShiftStatus(transaction, current.id, 'COMPLETED')
+    await setShiftStatus(client, current.id, 'COMPLETED')
 
     const segmentShifts = state.shifts
       .filter(shift => shift.segmentId === current.segmentId)
@@ -385,39 +374,37 @@ export async function advanceShift(gameId: string): Promise<GameState> {
     const currentIndex = segmentShifts.findIndex(shift => shift.id === current.id)
 
     if (currentIndex < segmentShifts.length - 1) {
-      await setShiftStatus(transaction, segmentShifts[currentIndex + 1].id, 'CURRENT')
+      await setShiftStatus(client, segmentShifts[currentIndex + 1].id, 'CURRENT')
     } else {
-      await setSegmentStatus(transaction, current.segmentId, 'COMPLETED')
+      await setSegmentStatus(client, current.segmentId, 'COMPLETED')
       const segmentIndex = state.segments.findIndex(segment => segment.id === current.segmentId)
       const nextSegment = state.segments[segmentIndex + 1]
 
       if (nextSegment) {
-        await setSegmentStatus(transaction, nextSegment.id, 'IN_PROGRESS')
+        await setSegmentStatus(client, nextSegment.id, 'IN_PROGRESS')
         const nextShift = state.shifts.find(shift => shift.segmentId === nextSegment.id)
         if (nextShift) {
-          await setShiftStatus(transaction, nextShift.id, 'CURRENT')
+          await setShiftStatus(client, nextShift.id, 'CURRENT')
         }
       } else {
-        await requestFor(transaction)
-          .input('gameId', sql.UniqueIdentifier, gameId)
-          .query(`
-            UPDATE dbo.Games
-            SET Status = N'COMPLETED', CompletedAt = SYSUTCDATETIME(), UpdatedAt = SYSUTCDATETIME()
-            WHERE Id = @gameId
-          `)
+        await query(
+          client,
+          `UPDATE dbo.games
+           SET status = 'COMPLETED', completed_at = now(), updated_at = now()
+           WHERE id = $1`,
+          [gameId],
+        )
       }
     }
 
-    await touchGame(transaction, gameId)
-    return getGameState(transaction, gameId)
+    await touchGame(client, gameId)
+    return getGameState(client, gameId)
   })
 }
 
 export async function uncompleteShift(gameId: string): Promise<GameState> {
-  const pool = await getPool()
-
-  return withTransaction(pool, async transaction => {
-    const state = await getGameState(transaction, gameId)
+  return withTransaction(async client => {
+    const state = await getGameState(client, gameId)
     const segmentOrder = new Map(state.segments.map(segment => [segment.id, segment.number]))
     const completed = state.shifts
       .filter(shift => shift.status === 'COMPLETED')
@@ -433,13 +420,13 @@ export async function uncompleteShift(gameId: string): Promise<GameState> {
 
     const current = state.shifts.find(shift => shift.status === 'CURRENT')
     if (current) {
-      await setShiftStatus(transaction, current.id, 'PENDING')
+      await setShiftStatus(client, current.id, 'PENDING')
     }
-    await setShiftStatus(transaction, lastCompleted.id, 'CURRENT')
+    await setShiftStatus(client, lastCompleted.id, 'CURRENT')
 
     const lastSegment = state.segments.find(segment => segment.id === lastCompleted.segmentId)
     if (lastSegment?.status === 'COMPLETED') {
-      await setSegmentStatus(transaction, lastSegment.id, 'IN_PROGRESS')
+      await setSegmentStatus(client, lastSegment.id, 'IN_PROGRESS')
     }
 
     if (current && current.segmentId !== lastCompleted.segmentId) {
@@ -449,31 +436,29 @@ export async function uncompleteShift(gameId: string): Promise<GameState> {
           shift => shift.segmentId === oldSegment.id && shift.status === 'COMPLETED',
         )
         if (!anyCompleted) {
-          await setSegmentStatus(transaction, oldSegment.id, 'PENDING')
+          await setSegmentStatus(client, oldSegment.id, 'PENDING')
         }
       }
     }
 
     if (state.game.status === 'COMPLETED') {
-      await requestFor(transaction)
-        .input('gameId', sql.UniqueIdentifier, gameId)
-        .query(`
-          UPDATE dbo.Games
-          SET Status = N'ACTIVE', CompletedAt = NULL, UpdatedAt = SYSUTCDATETIME()
-          WHERE Id = @gameId
-        `)
+      await query(
+        client,
+        `UPDATE dbo.games
+         SET status = 'ACTIVE', completed_at = NULL, updated_at = now()
+         WHERE id = $1`,
+        [gameId],
+      )
     }
 
-    await touchGame(transaction, gameId)
-    return getGameState(transaction, gameId)
+    await touchGame(client, gameId)
+    return getGameState(client, gameId)
   })
 }
 
 export async function injurySub(gameId: string, input: InjurySubInput): Promise<GameState> {
-  const pool = await getPool()
-
-  return withTransaction(pool, async transaction => {
-    const state = await getGameState(transaction, gameId)
+  return withTransaction(async client => {
+    const state = await getGameState(client, gameId)
     if (state.game.status !== 'ACTIVE') {
       throw ApiError.conflict('Injury substitutions require an active game')
     }
@@ -515,33 +500,27 @@ export async function injurySub(gameId: string, input: InjurySubInput): Promise<
     }
     const updatedLineup = currentLineup.map(id => (id === input.playerOutId ? input.playerInId : id))
 
-    await requestFor(transaction)
-      .input('gameId', sql.UniqueIdentifier, gameId)
-      .input('activePlayerIdsJson', sql.NVarChar(sql.MAX), JSON.stringify(newActive))
-      .input('injuredPlayerIdsJson', sql.NVarChar(sql.MAX), JSON.stringify(newInjured))
-      .query(`
-        UPDATE dbo.Games
-        SET ActivePlayerIdsJson = @activePlayerIdsJson, InjuredPlayerIdsJson = @injuredPlayerIdsJson,
-            UpdatedAt = SYSUTCDATETIME()
-        WHERE Id = @gameId
-      `)
+    await query(
+      client,
+      `UPDATE dbo.games
+       SET active_player_ids_json = $2::jsonb, injured_player_ids_json = $3::jsonb, updated_at = now()
+       WHERE id = $1`,
+      [gameId, JSON.stringify(newActive), JSON.stringify(newInjured)],
+    )
 
-    await requestFor(transaction)
-      .input('shiftId', sql.UniqueIdentifier, shift.id)
-      .input('lineupJson', sql.NVarChar(sql.MAX), JSON.stringify(updatedLineup))
-      .query('UPDATE dbo.Shifts SET LineupJson = @lineupJson WHERE Id = @shiftId')
+    await query(
+      client,
+      'UPDATE dbo.shifts SET lineup_json = $2::jsonb WHERE id = $1',
+      [shift.id, JSON.stringify(updatedLineup)],
+    )
 
     const splitMinute = (shift.startMinute + shift.endMinute) / 2
-    await requestFor(transaction)
-      .input('id', sql.UniqueIdentifier, crypto.randomUUID())
-      .input('shiftId', sql.UniqueIdentifier, shift.id)
-      .input('minute', sql.Decimal(6, 2), splitMinute)
-      .input('playerOutId', sql.UniqueIdentifier, input.playerOutId)
-      .input('playerInId', sql.UniqueIdentifier, input.playerInId)
-      .query(`
-        INSERT INTO dbo.ShiftSplits (Id, ShiftId, Minute, PlayerOutId, PlayerInId)
-        VALUES (@id, @shiftId, @minute, @playerOutId, @playerInId)
-      `)
+    await query(
+      client,
+      `INSERT INTO dbo.shift_splits (id, shift_id, minute, player_out_id, player_in_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [crypto.randomUUID(), shift.id, splitMinute, input.playerOutId, input.playerInId],
+    )
 
     const targets = futureShifts(state, shift.id)
     if (targets.length > 0) {
@@ -575,7 +554,7 @@ export async function injurySub(gameId: string, input: InjurySubInput): Promise<
 
       const stateLineups = chronologicalLineups(state, shift.id, updatedLineup)
       const existingState = computeTimelineState(newActive, stateLineups)
-      const playerMap = await getTeamPlayers(state.game.teamId)
+      const playerMap = await getTeamPlayers(client, state.game.teamId)
       const positionConfig = buildPositionConfig(state.game, playerMap, 'midgame')
       const generated = generateLineupsForDurations(
         newActive,
@@ -589,26 +568,25 @@ export async function injurySub(gameId: string, input: InjurySubInput): Promise<
 
       for (let index = 0; index < targets.length; index++) {
         if (!generated[index]) continue
-        await requestFor(transaction)
-          .input('shiftId', sql.UniqueIdentifier, targets[index].id)
-          .input('lineupJson', sql.NVarChar(sql.MAX), JSON.stringify(generated[index]))
-          .query('UPDATE dbo.Shifts SET LineupJson = @lineupJson WHERE Id = @shiftId')
+        await query(
+          client,
+          'UPDATE dbo.shifts SET lineup_json = $2::jsonb WHERE id = $1',
+          [targets[index].id, JSON.stringify(generated[index])],
+        )
       }
     }
 
-    await touchGame(transaction, gameId)
-    return getGameState(transaction, gameId)
+    await touchGame(client, gameId)
+    return getGameState(client, gameId)
   })
 }
 
 export async function updateActiveRoster(gameId: string, input: UpdateRosterInput): Promise<GameState> {
-  const pool = await getPool()
-
-  return withTransaction(pool, async transaction => {
-    const state = await getGameState(transaction, gameId)
+  return withTransaction(async client => {
+    const state = await getGameState(client, gameId)
 
     if (state.game.status === 'DRAFT') {
-      const draftPlayers = await getTeamPlayers(state.game.teamId)
+      const draftPlayers = await getTeamPlayers(client, state.game.teamId)
       validateActivePlayers(draftPlayers, input.activePlayerIds)
 
       const positionConfig = buildPositionConfig(state.game, draftPlayers, 'midgame')
@@ -624,28 +602,26 @@ export async function updateActiveRoster(gameId: string, input: UpdateRosterInpu
       )
       const shifts = buildShifts(gameId, state.segments, lineups)
 
-      await requestFor(transaction)
-        .input('gameId', sql.UniqueIdentifier, gameId)
-        .input('activePlayerIdsJson', sql.NVarChar(sql.MAX), JSON.stringify(input.activePlayerIds))
-        .query(`
-          UPDATE dbo.Games
-          SET ActivePlayerIdsJson = @activePlayerIdsJson, InjuredPlayerIdsJson = N'[]',
-              UpdatedAt = SYSUTCDATETIME()
-          WHERE Id = @gameId
-        `)
-      await requestFor(transaction).input('gameId', sql.UniqueIdentifier, gameId).query('DELETE FROM dbo.Shifts WHERE GameId = @gameId')
+      await query(
+        client,
+        `UPDATE dbo.games
+         SET active_player_ids_json = $2::jsonb, injured_player_ids_json = '[]'::jsonb, updated_at = now()
+         WHERE id = $1`,
+        [gameId, JSON.stringify(input.activePlayerIds)],
+      )
+      await query(client, 'DELETE FROM dbo.shifts WHERE game_id = $1', [gameId])
       for (const shift of shifts) {
-        await insertShift(transaction, shift)
+        await insertShift(client, shift)
       }
-      await touchGame(transaction, gameId)
-      return getGameState(transaction, gameId)
+      await touchGame(client, gameId)
+      return getGameState(client, gameId)
     }
 
     if (state.game.status !== 'ACTIVE') {
       throw ApiError.conflict('Only draft or active games can change rosters')
     }
 
-    const playerMap = await getTeamPlayers(state.game.teamId)
+    const playerMap = await getTeamPlayers(client, state.game.teamId)
     validateActivePlayers(playerMap, input.activePlayerIds)
 
     const current = state.shifts.find(shift => shift.status === 'CURRENT')
@@ -653,15 +629,13 @@ export async function updateActiveRoster(gameId: string, input: UpdateRosterInpu
       throw ApiError.conflict('There is no current shift to recalculate from')
     }
 
-    await requestFor(transaction)
-      .input('gameId', sql.UniqueIdentifier, gameId)
-      .input('activePlayerIdsJson', sql.NVarChar(sql.MAX), JSON.stringify(input.activePlayerIds))
-      .query(`
-        UPDATE dbo.Games
-        SET ActivePlayerIdsJson = @activePlayerIdsJson, InjuredPlayerIdsJson = N'[]',
-            UpdatedAt = SYSUTCDATETIME()
-        WHERE Id = @gameId
-      `)
+    await query(
+      client,
+      `UPDATE dbo.games
+       SET active_player_ids_json = $2::jsonb, injured_player_ids_json = '[]'::jsonb, updated_at = now()
+       WHERE id = $1`,
+      [gameId, JSON.stringify(input.activePlayerIds)],
+    )
 
     const targets = futureShifts(state, current.id)
     if (targets.length > 0) {
@@ -707,15 +681,16 @@ export async function updateActiveRoster(gameId: string, input: UpdateRosterInpu
 
       for (let index = 0; index < targets.length; index++) {
         if (!generated[index]) continue
-        await requestFor(transaction)
-          .input('shiftId', sql.UniqueIdentifier, targets[index].id)
-          .input('lineupJson', sql.NVarChar(sql.MAX), JSON.stringify(generated[index]))
-          .query('UPDATE dbo.Shifts SET LineupJson = @lineupJson WHERE Id = @shiftId')
+        await query(
+          client,
+          'UPDATE dbo.shifts SET lineup_json = $2::jsonb WHERE id = $1',
+          [targets[index].id, JSON.stringify(generated[index])],
+        )
       }
     }
 
-    await touchGame(transaction, gameId)
-    return getGameState(transaction, gameId)
+    await touchGame(client, gameId)
+    return getGameState(client, gameId)
   })
 }
 
@@ -754,16 +729,10 @@ function chronologicalLineups(state: GameState, currentShiftId: string, currentL
   return lineups
 }
 
-async function setShiftStatus(target: Target, shiftId: string, status: Shift['status']): Promise<void> {
-  await requestFor(target)
-    .input('shiftId', sql.UniqueIdentifier, shiftId)
-    .input('status', sql.NVarChar(20), status)
-    .query('UPDATE dbo.Shifts SET Status = @status WHERE Id = @shiftId')
+async function setShiftStatus(target: Queryable, shiftId: string, status: Shift['status']): Promise<void> {
+  await query(target, 'UPDATE dbo.shifts SET status = $2 WHERE id = $1', [shiftId, status])
 }
 
-async function setSegmentStatus(target: Target, segmentId: string, status: Segment['status']): Promise<void> {
-  await requestFor(target)
-    .input('segmentId', sql.UniqueIdentifier, segmentId)
-    .input('status', sql.NVarChar(20), status)
-    .query('UPDATE dbo.Segments SET Status = @status WHERE Id = @segmentId')
+async function setSegmentStatus(target: Queryable, segmentId: string, status: Segment['status']): Promise<void> {
+  await query(target, 'UPDATE dbo.segments SET status = $2 WHERE id = $1', [segmentId, status])
 }

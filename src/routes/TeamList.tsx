@@ -4,6 +4,7 @@ import { Plus, Trash2 } from 'lucide-react'
 import type { Team } from '@subs/shared'
 import { createTeam, deleteTeam, errorMessage, updateTeam } from '../api/client'
 import { useBootstrap, useInvalidateBootstrap } from '../api/hooks'
+import { useAuth } from '../auth/AuthContext'
 import BasketballIcon from '../components/BasketballIcon'
 import Button from '../components/ui/button'
 import Card from '../components/ui/card'
@@ -14,6 +15,7 @@ export default function TeamList() {
   const navigate = useNavigate()
   const { data, isLoading, error: loadError } = useBootstrap()
   const invalidate = useInvalidateBootstrap()
+  const { user, signOut } = useAuth()
 
   const [showCreate, setShowCreate] = useState(false)
   const [createName, setCreateName] = useState('')
@@ -94,12 +96,18 @@ export default function TeamList() {
           <BasketballIcon className="h-8 w-8 text-orange-500" />
           <h1 className="text-2xl font-bold text-slate-900">Teams</h1>
         </div>
-        {teams.length > 0 && (
-          <Button onClick={() => setShowCreate(true)}>
-            <Plus className="mr-1.5 h-4 w-4" />
-            Add Team
+        <div className="flex items-center gap-2">
+          <span className="hidden text-xs text-slate-500 sm:inline">{user.email}</span>
+          <Button variant="ghost" size="sm" onClick={() => void signOut()}>
+            Sign out
           </Button>
-        )}
+          {teams.length > 0 && (
+            <Button onClick={() => setShowCreate(true)}>
+              <Plus className="mr-1.5 h-4 w-4" />
+              Add Team
+            </Button>
+          )}
+        </div>
       </header>
 
       {error && <p className="mb-4 text-sm text-red-500">{error}</p>}
