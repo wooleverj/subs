@@ -53,7 +53,8 @@ Because the frontend and API share one origin, CORS is unnecessary. State-changi
 
 - [ ] Replace `mssql` / Azure Functions with PostgreSQL driver and Node HTTP server.
 - [ ] Port repository queries and transaction boundaries to PostgreSQL.
-- [ ] Add a PostgreSQL migration runner and apply the initial schema.
+- [x] Add a PostgreSQL migration runner (`npm run db:migrate:postgres`, or `-- --dry-run` to preview); it records applied versions in `public.schema_migrations` and runs each file in a transaction.
+- [ ] Execute the runner against the provisioned empty Neon database and verify the schema.
 - [ ] Add Google ID-token verification and allowlist gate.
 - [ ] Add session creation, lookup, expiration, and revocation.
 - [ ] Add a sign-in screen and authenticated app bootstrap.
