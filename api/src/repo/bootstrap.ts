@@ -52,15 +52,13 @@ ORDER BY ss.shift_id, ss.minute
 
 export async function getBootstrap(): Promise<BootstrapData> {
   return withTransaction(async client => {
-    const [teamsResult, playersResult, gamesResult, segmentsResult, shiftsResult, splitsResult] =
-      await Promise.all([
-        query<Row>(client, TEAMS_QUERY),
-        query<Row>(client, PLAYERS_QUERY),
-        query<Row>(client, GAMES_QUERY),
-        query<Row>(client, SEGMENTS_QUERY),
-        query<Row>(client, SHIFTS_QUERY),
-        query<Row>(client, SHIFT_SPLITS_QUERY),
-      ])
+    // Sequential: a single pg client can only run one query at a time within the transaction.
+    const teamsResult = await query<Row>(client, TEAMS_QUERY)
+    const playersResult = await query<Row>(client, PLAYERS_QUERY)
+    const gamesResult = await query<Row>(client, GAMES_QUERY)
+    const segmentsResult = await query<Row>(client, SEGMENTS_QUERY)
+    const shiftsResult = await query<Row>(client, SHIFTS_QUERY)
+    const splitsResult = await query<Row>(client, SHIFT_SPLITS_QUERY)
 
     return {
       teams: teamsResult.rows.map(mapTeam),
