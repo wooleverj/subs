@@ -17,6 +17,25 @@ export const PRESET_TEMPLATES: Record<string, LineupTemplate> = {
   Big: ['G', 'F', 'F', 'C', 'C'],
 }
 
+/**
+ * The editor shows five empty chips when no template is set, but a stored template
+ * must always be a complete five-position array. Tapping an empty chip therefore
+ * starts from the Balanced preset and applies the tapped position, rather than
+ * emitting a partial array with holes that the API would reject.
+ */
+export function setTemplateSlot(
+  template: LineupTemplate | undefined,
+  index: number,
+  position: Position,
+): LineupTemplate {
+  const next =
+    template && template.length === PRESET_TEMPLATES.Balanced.length
+      ? [...template]
+      : [...PRESET_TEMPLATES.Balanced]
+  next[index] = position
+  return next
+}
+
 export const PRIORITY_LABELS: Record<
   'BALANCED' | 'EQUAL_TIME' | 'TEMPLATE',
   { label: string; help: string }

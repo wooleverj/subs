@@ -1,5 +1,5 @@
 import type { LineupTemplate, Position } from '@subs/shared'
-import { POSITION_TITLES, PRESET_TEMPLATES, nextPosition } from '../lib/positions'
+import { POSITION_TITLES, PRESET_TEMPLATES, nextPosition, setTemplateSlot } from '../lib/positions'
 import { cn } from '../lib/utils'
 
 const CHIP_ACTIVE: Record<Position, string> = {
@@ -109,12 +109,10 @@ const SLOT_COUNT = 5
  * arbitrary templates reachable — the presets below are conveniences, not the only
  * options.
  *
- * `onChange` is called with `undefined` when every slot is empty, so "no template" is
- * distinguishable from "a template of five flex slots" at the storage layer. The two
- * differ: a template of five flex slots is still a template and still runs the solver,
- * whereas no template runs the original position-blind algorithm. Both render as five
- * empty chips, because the distinction only matters to the algorithm and the coach
- * reaches either state by tapping chips, not by a separate control.
+ * `onChange` is called with `undefined` only by the "No template" control. A stored
+ * template is always five concrete positions, because the API and solver reject holes.
+ * When the coach taps a chip while no template is set, the editor starts from the
+ * Balanced preset so every other slot is filled in the same request.
  */
 export function LineupTemplateEditor({
   value,
@@ -130,9 +128,7 @@ export function LineupTemplateEditor({
     value && value.length === SLOT_COUNT ? value : Array.from({ length: SLOT_COUNT }, () => undefined)
 
   function update(index: number, pos: Position) {
-    const next = [...slots] as LineupTemplate
-    next[index] = pos
-    onChange(next)
+    onChange(setTemplateSlot(value, index, pos))
   }
 
   const hasTemplate = value !== undefined && value.length === SLOT_COUNT
