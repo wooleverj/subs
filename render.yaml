@@ -3,7 +3,10 @@ services:
     name: subs
     runtime: node
     plan: free
-    buildCommand: npm ci && npm run build && npm run build:api
+    # Render applies NODE_ENV=production during the build too, which makes
+    # `npm ci` skip devDependencies. The build needs Vite, TypeScript, and
+    # @types packages, so include dev dependencies explicitly.
+    buildCommand: npm ci --include=dev && npm run build && npm run build:api
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
